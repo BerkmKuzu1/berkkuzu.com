@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 380" width="600" height="380" role="img" aria-labelledby="t d">
+<title id="t">Digital Design Drills: nine VHDL drills, tested in CI</title>
+<desc id="d">Nine drills in three groups. Clock domains: a 2-FF synchronizer with a metastability model, an async FIFO with Gray-code pointers, a sync FIFO with a skid buffer. Interfaces: an 8N1 UART, an AXI4-Lite register slave, a round-robin arbiter. RISC-V datapath: an RV32I ALU with a register file, an RV32M multiplier and divider, a direct-mapped cache. The AXI4-Lite slave, the arbiter and the register file have formal proofs. In CI, the testbenches of all nine drills pass and all ten SymbiYosys tasks pass.</desc>
+<rect width="600" height="380" fill="#111318"/>
+<g font-family="ui-monospace,Cascadia Code,JetBrains Mono,Menlo,Consolas,monospace">
+<text x="30" y="36" font-size="14" fill="#b7bdc8">nine drills &#183; make sim &#183; make formal</text>
+<g font-size="12.5" fill="#69727f" text-anchor="middle">
+<text x="114" y="62">clock domains</text>
+<text x="300" y="62">interfaces</text>
+<text x="486" y="62">risc-v datapath</text>
+</g>
+<g fill="#151a22" stroke="#2e3846" stroke-width="1.5">
+<rect x="30" y="72" width="168" height="56" rx="7"/>
+<rect x="30" y="136" width="168" height="56" rx="7"/>
+<rect x="30" y="200" width="168" height="56" rx="7"/>
+<rect x="216" y="72" width="168" height="56" rx="7"/>
+<rect x="216" y="136" width="168" height="56" rx="7" stroke="#46c98a"/>
+<rect x="216" y="200" width="168" height="56" rx="7" stroke="#46c98a"/>
+<rect x="402" y="72" width="168" height="56" rx="7" stroke="#46c98a"/>
+<rect x="402" y="136" width="168" height="56" rx="7"/>
+<rect x="402" y="200" width="168" height="56" rx="7"/>
+</g>
+<g font-size="13" fill="#f59410">
+<text x="42" y="95">01</text>
+<text x="42" y="159">02</text>
+<text x="42" y="223">03</text>
+<text x="228" y="95">04</text>
+<text x="228" y="159">08</text>
+<text x="228" y="223">07</text>
+<text x="414" y="95">05</text>
+<text x="414" y="159">06</text>
+<text x="414" y="223">09</text>
+</g>
+<g font-size="13" fill="#e8ecf2">
+<text x="66" y="95">2-FF sync</text>
+<text x="66" y="159">async FIFO</text>
+<text x="66" y="223">sync FIFO</text>
+<text x="252" y="95">UART 8N1</text>
+<text x="252" y="159">AXI4-Lite</text>
+<text x="252" y="223">arbiter</text>
+<text x="438" y="95">RV32I ALU</text>
+<text x="438" y="159">RV32M mul/div</text>
+<text x="438" y="223">cache</text>
+</g>
+<g font-size="11" fill="#98a1af">
+<text x="42" y="117">metastability model</text>
+<text x="42" y="181">Gray-code pointers</text>
+<text x="42" y="245">+ skid buffer</text>
+<text x="228" y="117">&#177;5 % baud tolerance</text>
+<text x="228" y="181">register slave</text>
+<text x="228" y="245">round-robin, fair</text>
+<text x="414" y="117">+ register file</text>
+<text x="414" y="181">34-cycle sequential</text>
+<text x="414" y="245">direct-mapped</text>
+</g>
+<g fill="#46c98a" fill-opacity="0.12" stroke="#46c98a" stroke-width="1.2">
+<rect x="336" y="145" width="40" height="16" rx="8"/>
+<rect x="336" y="209" width="40" height="16" rx="8"/>
+<rect x="522" y="81" width="40" height="16" rx="8"/>
+</g>
+<g font-size="10" fill="#46c98a" text-anchor="middle">
+<text x="356" y="157">proof</text>
+<text x="356" y="221">proof</text>
+<text x="542" y="93">proof</text>
+</g>
+<text x="30" y="298" font-size="13" fill="#69727f">self-checking testbenches</text>
+<text x="30" y="326" font-size="20" font-weight="700" fill="#46c98a">9/9 PASS</text>
+<text x="30" y="348" font-size="13" fill="#98a1af">cocotb &#183; VHDL &#183; GHDL</text>
+<text x="300" y="326" font-size="13" fill="#b7bdc8" text-anchor="middle">CI &#183; every push</text>
+<g text-anchor="end">
+<text x="570" y="298" font-size="13" fill="#69727f">SymbiYosys tasks</text>
+<text x="570" y="326" font-size="20" font-weight="700" fill="#46c98a">10/10 PASS</text>
+<text x="570" y="348" font-size="13" fill="#98a1af">k-induction &#183; cover</text>
+</g>
+</g>
+</svg>
