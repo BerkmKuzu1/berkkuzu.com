@@ -65,6 +65,9 @@ başına yeni bir blok eklemek. HTML'e dokunmuyorsun, sayfa kendi kendine
 - `id` adres çubuğunda kullanılır: `log.html#kisa-slug-adres-icin`
 - `date` `YYYY-AA-GG` formatında. Sıralamayla uğraşma, sayfa kendi sıralar.
 - `body`, `links` ve `tags` isteğe bağlı — sadece `summary` de yeterli.
+- `url` isteğe bağlı: kaydın kendi sayfası varsa (örnek `"url": "ila-vio.html"`)
+  başlık oraya gider, yoksa `log.html#id` adresine. `links` içindeki site içi
+  adresler aynı sekmede, dış adresler yeni sekmede açılır.
 - Etiket filtreleri `tags` alanlarından otomatik üretilir.
 
 Commit'leyip push'ladığında yayında. Başka adım yok.

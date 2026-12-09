@@ -1,4 +1,17 @@
 {
   "entries": [
+    {
+      "id": "ila-vio",
+      "date": "2026-12-10",
+      "title": "ILA and VIO: inside a running FPGA",
+      "url": "ila-vio.html",
+      "tags": ["FPGA", "Vivado", "Debug"],
+      "summary": "How Vivado's ILA and VIO debug cores work: the JTAG path to the PC, triggers and capture control, the VIO dashboard, two ways to add them, what they cost on an Artix-7 and what usually goes wrong.",
+      "body": [
+        "A long read with figures and two models that run in the browser: arm an ILA trigger and watch the capture window fill, or drive a VIO dashboard and see what one reading every 500 ms can and cannot show.",
+        "The cost numbers come from batch runs of Vivado 2023.2 for an XC7A100T: the debug hub, an ILA of 36 bits by 4,096 samples and a small VIO take 1,471 LUTs and 4.5 block RAM tiles, next to a counter of 15 LUTs."
+      ],
+      "links": [{ "label": "Read the article", "url": "ila-vio.html" }]
+    }
   ]
 }

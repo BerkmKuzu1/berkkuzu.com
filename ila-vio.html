@@ -1,0 +1,2328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>ILA and VIO — Berk Muammer Kuzu</title>
+<meta name="description" content="How the ILA and VIO debug cores of Vivado work inside a running FPGA: the JTAG path and the debug hub, triggers and capture windows, VIO probes, two ways to add them, the Tcl that drives them, what they cost on an Artix-7, and the errors you will meet.">
+<link rel="canonical" href="https://berkkuzu.com/ila-vio.html">
+
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="berkkuzu.com">
+<meta property="og:title" content="ILA and VIO, inside a running FPGA">
+<meta property="og:description" content="Two debug cores that Vivado builds next to your logic: one records signals at full clock speed, the other gives you switches and LEDs on your PC. With interactive models and real numbers from Vivado 2023.2.">
+<meta property="og:url" content="https://berkkuzu.com/ila-vio.html">
+<meta property="og:image" content="https://berkkuzu.com/assets/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+
+<meta name="theme-color" content="#0b0d11" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<link rel="icon" href="assets/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="assets/favicon.png">
+
+<link rel="stylesheet" href="style.css?v=20261104b">
+<script>try{var t=localStorage.getItem("theme");if(t){document.documentElement.setAttribute("data-theme",t);}}catch(e){}</script>
+
+<style>
+/* --------------------------------------------------------------------------
+   ILA and VIO. Uses the site's tokens from style.css and adds a few colours
+   for the diagrams. One article, ten sections; the system figure, the ILA
+   trigger model, the VIO dashboard model and the cost chart are interactive.
+   -------------------------------------------------------------------------- */
+:root {
+    --ok: #46c98a;   --ok-soft: rgba(70, 201, 138, 0.14);
+    --bad: #f2776c;  --bad-soft: rgba(242, 119, 108, 0.14);
+    --info: #66adf0; --info-soft: rgba(102, 173, 240, 0.14);
+    --vio: #ad97f9;  --vio-soft: rgba(173, 151, 249, 0.15);
+    --term-bg: #07090c;
+    --code-bg: #0c0f14;
+    --hl-k: #ff9f43; --hl-t: #66adf0; --hl-s: #8fd18f; --hl-c: #6b7686; --hl-n: #d4a3ff;
+}
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+        --ok: #17824d;   --ok-soft: rgba(23, 130, 77, 0.1);
+        --bad: #c03a2d;  --bad-soft: rgba(192, 58, 45, 0.09);
+        --info: #1d6aad; --info-soft: rgba(29, 106, 173, 0.09);
+        --vio: #5b42c2;  --vio-soft: rgba(91, 66, 194, 0.09);
+        --term-bg: #10141b;
+        --code-bg: #f7f8fa;
+        --hl-k: #b35900; --hl-t: #1d6aad; --hl-s: #2f7d32; --hl-c: #8a94a3; --hl-n: #7a3fb8;
+    }
+}
+:root[data-theme="light"] {
+    --ok: #17824d;   --ok-soft: rgba(23, 130, 77, 0.1);
+    --bad: #c03a2d;  --bad-soft: rgba(192, 58, 45, 0.09);
+    --info: #1d6aad; --info-soft: rgba(29, 106, 173, 0.09);
+    --vio: #5b42c2;  --vio-soft: rgba(91, 66, 194, 0.09);
+    --term-bg: #10141b;
+    --code-bg: #f7f8fa;
+    --hl-k: #b35900; --hl-t: #1d6aad; --hl-s: #2f7d32; --hl-c: #8a94a3; --hl-n: #7a3fb8;
+}
+
+.wide { max-width: 1200px; }
+
+.crumbs { font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-mute); margin-bottom: 0.9rem; }
+.crumbs a { color: var(--text-dim); text-decoration: none; }
+.crumbs a:hover { color: var(--accent); }
+
+.art-head { padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1.6rem; }
+.art-head h1 { font-size: clamp(2.1rem, 5.6vw, 3.3rem); margin-bottom: 0.7rem; }
+.art-head h1 span { color: var(--accent); }
+.art-head .section-intro { max-width: 74ch; }
+.head-links { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1.1rem; align-items: center; }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.7rem; }
+.stat { padding: 0.9rem 1rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-soft); }
+.stat strong { display: block; font-size: 1.45rem; color: var(--accent); letter-spacing: -0.02em; }
+.stat .stat-l { display: block; font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text); margin: 0.15rem 0 0.3rem; }
+.stat .stat-d { display: block; font-size: 0.84rem; color: var(--text-dim); line-height: 1.4; }
+
+.art-sec { padding-top: 1.2rem; }
+.page-head + .art-sec { padding-top: clamp(2rem, 5vw, 3rem); }
+.kicker { font-family: var(--font-mono); font-size: 0.75rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent); margin: 0; }
+.art-sec h2 { font-size: clamp(1.5rem, 3.4vw, 2.1rem); margin: 0.3rem 0 0.6rem; }
+.art-sec h3 { font-size: 1.12rem; margin: 1.6rem 0 0.5rem; }
+.lead, .prose p { color: var(--text-dim); max-width: 74ch; margin: 0 0 1.1rem; }
+.prose ul, .prose ol { color: var(--text-dim); max-width: 74ch; margin: 0 0 1.1rem; padding-left: 1.2rem; display: grid; gap: 0.35rem; }
+.prose strong, .lead strong { color: var(--text); font-weight: 600; }
+.lead code, .prose code, .panel code, .msg code, .tbl code, .pit code, .c-plain code, .note code, .cap code {
+    font-family: var(--font-mono); font-size: 0.86em; background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 0.02em 0.32em; color: var(--accent); overflow-wrap: anywhere;
+}
+.c-visual { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.1rem; margin-bottom: 1.25rem; box-shadow: var(--shadow); min-width: 0; }
+.c-plain { display: flex; gap: 0.8rem; align-items: flex-start; margin: 0 0 1.1rem; padding: 0.85rem 1rem; border-radius: var(--radius-sm); background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--text); font-size: 0.96rem; max-width: 80ch; }
+.c-plain b { font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); white-space: nowrap; padding-top: 0.2rem; }
+.cap { font-size: 0.86rem; color: var(--text-mute); margin: 0.7rem 0 0; max-width: 90ch; }
+.cap b { color: var(--text-dim); font-weight: 600; }
+.note { font-size: 0.82rem; color: var(--text-mute); margin: 0.6rem 0 0; }
+.note + .prose { margin-top: 1.1rem; }
+
+/* evidence tags */
+.ev { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 600; letter-spacing: 0.04em; padding: 0.05rem 0.4rem; border-radius: 5px; white-space: nowrap; vertical-align: 0.08em; margin: 0 0.1rem; }
+.ev-doc { background: var(--info-soft); color: var(--info); }
+.ev-viv { background: var(--vio-soft); color: var(--vio); }
+.ev-sim { background: var(--ok-soft); color: var(--ok); }
+
+/* widgets */
+.cbtn { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.45rem 0.85rem; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-size: 0.88rem; font-weight: 550; cursor: pointer; transition: border-color var(--speed), background-color var(--speed); }
+.cbtn:hover { border-color: var(--accent-line); }
+.cbtn:disabled { opacity: 0.4; cursor: default; }
+.cbtn.pri { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.cbtn.pri:hover { background: var(--accent-hi); }
+.cbtn.sm { padding: 0.28rem 0.6rem; font-size: 0.8rem; }
+.row { display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem; align-items: center; margin-bottom: 0.9rem; }
+.seg { display: inline-flex; flex-wrap: wrap; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-soft); }
+.seg button { border: 0; background: none; color: var(--text-dim); font: inherit; font-size: 0.84rem; padding: 0.3rem 0.7rem; border-radius: 6px; cursor: pointer; }
+.seg button:hover { color: var(--text); }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-line); }
+.seg-l { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-mute); margin-right: 0.2rem; }
+.kvs { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.6rem; margin-top: 0.9rem; }
+.kv { background: var(--bg-soft); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.55rem 0.75rem; min-width: 0; }
+.kv span { display: block; font-family: var(--font-mono); font-size: 0.68rem; color: var(--text-mute); }
+.kv strong { display: block; font-size: 1.1rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kv.acc strong { color: var(--accent); }
+.msg { margin-top: 0.8rem; padding: 0.6rem 0.8rem; border-radius: var(--radius-sm); background: var(--bg-soft); border: 1px solid var(--border); font-size: 0.92rem; color: var(--text-dim); }
+.msg.ok { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.msg.bad { background: var(--bad-soft); border-color: transparent; color: var(--bad); }
+.msg.acc { background: var(--accent-soft); border-color: transparent; color: var(--text); }
+.hint { font-size: 0.86rem; color: var(--text-mute); margin: 0 0 0.7rem; }
+.h4 { font-size: 0.82rem; font-family: var(--font-mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-mute); margin: 1.4rem 0 0.5rem; }
+.h4:first-child { margin-top: 0; }
+.tblwrap { overflow-x: auto; margin-bottom: 1.1rem; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.tbl th { text-align: left; font-weight: 600; color: var(--text); padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border-strong); white-space: nowrap; }
+.tbl td { padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); color: var(--text-dim); vertical-align: top; }
+.tbl td.mono, .tbl .mono { font-family: var(--font-mono); font-size: 0.84rem; color: var(--text); }
+.tbl td.num, .tbl th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tbl tr.sub td { font-size: 0.84rem; }
+.tbl tr.sub td:first-child { padding-left: 1.4rem; }
+.tbl tr.hl td { background: var(--accent-soft); }
+.chip-src { font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 0.12rem 0.5rem; text-decoration: none; }
+a.chip-src:hover { color: var(--accent); border-color: var(--accent-line); }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+select, .inp { font: inherit; font-size: 0.86rem; color: var(--text); background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 6px; padding: 0.25rem 0.4rem; }
+.inp { font-family: var(--font-mono); width: 11.5ch; }
+.inp.bad { border-color: var(--bad); }
+select:focus-visible, .inp:focus-visible, .cbtn:focus-visible, .seg button:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 1px; }
+
+/* code */
+pre.code { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.75rem 0.9rem; font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.55; overflow-x: auto; margin: 0 0 1rem; color: var(--text); font-variant-ligatures: none; tab-size: 4; }
+.hk { color: var(--hl-k); } .ht { color: var(--hl-t); } .hs { color: var(--hl-s); } .hc { color: var(--hl-c); font-style: italic; } .hn { color: var(--hl-n); }
+.code-h { display: flex; justify-content: space-between; align-items: baseline; gap: 0.6rem; font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-mute); margin: 0 0 0.35rem; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.2rem; align-items: start; }
+
+/* figures */
+.figwrap { overflow-x: auto; position: relative; }
+.figwrap svg.fig { min-width: 560px; }
+svg.fig { width: 100%; height: auto; display: block; }
+.swipe { display: none; margin: 0.5rem 0 0; text-align: center; font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-mute); }
+.sys { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(250px, 1fr); gap: 1.2rem; align-items: stretch; }
+.panel { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-soft); padding: 1rem 1.1rem; min-height: 300px; }
+.panel h3 { font-size: 1.12rem; margin: 0.2rem 0 0.15rem; }
+.panel .sub { font-family: var(--font-mono); font-size: 0.76rem; color: var(--accent); margin: 0 0 0.7rem; }
+.panel p { color: var(--text-dim); font-size: 0.93rem; margin: 0 0 0.7rem; }
+.panel strong { color: var(--text); font-weight: 600; }
+
+.sv-t { font: 12px var(--font-sans); fill: var(--text-dim); }
+.sv-s { font: 10.5px var(--font-sans); fill: var(--text-mute); }
+.sv-h { font: 600 12.5px var(--font-sans); fill: var(--text); }
+.sv-m { font: 11px var(--font-mono); fill: var(--text-dim); }
+.sv-ms { font: 10px var(--font-mono); fill: var(--text-mute); }
+.sv-acc { fill: var(--accent); } .sv-infot { fill: var(--info); } .sv-viot { fill: var(--vio); } .sv-okt { fill: var(--ok); }
+.sv-box { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 1; transition: fill 0.2s, stroke 0.2s; }
+.sv-box.acc { fill: var(--accent-soft); stroke: var(--accent-line); }
+.sv-box.ok { fill: var(--ok-soft); stroke: var(--ok); }
+.sv-box.info { fill: var(--info-soft); stroke: var(--info); }
+.sv-box.vio { fill: var(--vio-soft); stroke: var(--vio); }
+.sv-box.bad { fill: var(--bad-soft); stroke: var(--bad); }
+.sv-box.none { fill: none; stroke: var(--border-strong); stroke-dasharray: 4 3; }
+.sv-box.plain { fill: var(--bg-soft); }
+.sv-line { stroke: var(--text-mute); stroke-width: 1.4; fill: none; }
+.sv-line.acc { stroke: var(--accent); } .sv-line.info { stroke: var(--info); } .sv-line.vio { stroke: var(--vio); } .sv-line.ok { stroke: var(--ok); } .sv-line.bad { stroke: var(--bad); }
+.sv-line.thin { stroke-width: 1; }
+.sv-head { fill: var(--text-mute); } .sv-head.acc { fill: var(--accent); } .sv-head.info { fill: var(--info); } .sv-head.vio { fill: var(--vio); } .sv-head.ok { fill: var(--ok); }
+.sv-dash { stroke: var(--border-strong); stroke-width: 1; stroke-dasharray: 3 3; fill: none; }
+.sv-grid { stroke: var(--border); stroke-width: 1; }
+.sv-band { fill: var(--ok-soft); } .sv-band.acc { fill: var(--accent-soft); } .sv-band.info { fill: var(--info-soft); } .sv-band.vio { fill: var(--vio-soft); } .sv-band.bad { fill: var(--bad-soft); }
+.pick { cursor: pointer; }
+.pick:hover .sv-box, .pick:focus .sv-box { stroke: var(--accent); }
+.pick:focus { outline: none; }
+.pick:focus-visible .sv-box { stroke-width: 2.4; }
+.pick.on .sv-box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.2; }
+.flow { stroke-dasharray: 7 5; animation: flow 0.9s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -12; } }
+
+/* waveforms */
+.wv-bus { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+.wv-bus.st { fill: var(--info-soft); stroke: var(--info); }
+.wv-bit { stroke: var(--ok); stroke-width: 1.6; fill: none; }
+.wv-t { font: 10.5px var(--font-mono); fill: var(--text); }
+.wv-sm { font-size: 9px; fill: var(--text-dim); }
+.wv-ax { font: 10px var(--font-mono); fill: var(--text-mute); }
+.wv-name { font: 11.5px var(--font-mono); fill: var(--text-dim); }
+.wv-grid { stroke: var(--border); stroke-width: 1; }
+.wv-trig { stroke: var(--bad); stroke-width: 1.6; }
+.wv-trigt { font: 700 10.5px var(--font-mono); fill: var(--bad); }
+.wv-cur { stroke: var(--text-mute); stroke-width: 1; }
+.wv-bg { fill: var(--bg-soft); stroke: var(--border); }
+
+/* the ILA model */
+.trig { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-bottom: 0.9rem; }
+.trig th { text-align: left; font-family: var(--font-mono); font-size: 0.7rem; font-weight: 600; color: var(--text-mute); padding: 0.3rem 0.5rem; border-bottom: 1px solid var(--border-strong); white-space: nowrap; }
+.trig td { padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.trig td.pn { font-family: var(--font-mono); color: var(--text); white-space: nowrap; }
+.trig tr.off td.pn { color: var(--text-mute); }
+.trig input[type=checkbox] { accent-color: var(--accent); width: 1rem; height: 1rem; }
+.status { display: flex; flex-wrap: wrap; gap: 4px; margin: 0.2rem 0 0.8rem; }
+.status span { flex: 1 1 auto; text-align: center; font-family: var(--font-mono); font-size: 0.72rem; padding: 0.35rem 0.5rem; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-soft); color: var(--text-mute); white-space: nowrap; }
+.status span.seen { color: var(--text-dim); border-color: var(--accent-line); }
+.status span.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.wtip { position: absolute; pointer-events: none; z-index: 3; min-width: 9.5rem; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: var(--shadow); padding: 0.45rem 0.6rem; font-size: 0.78rem; color: var(--text-dim); display: none; }
+.wtip b { display: block; font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-mute); font-weight: 600; margin-bottom: 0.2rem; }
+.wtip div { display: flex; justify-content: space-between; gap: 0.8rem; font-family: var(--font-mono); }
+.wtip div span:last-child { color: var(--text); font-weight: 600; }
+
+/* the VIO model */
+.vio { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1.1rem; align-items: start; }
+.dash { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.dash th { text-align: left; font-family: var(--font-mono); font-size: 0.7rem; font-weight: 600; color: var(--text-mute); padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border-strong); white-space: nowrap; }
+.dash td { padding: 0.45rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: middle; color: var(--text-dim); }
+.dash td.pn { font-family: var(--font-mono); color: var(--text); white-space: nowrap; }
+.dash td.val { font-family: var(--font-mono); color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dash td.dir { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-mute); }
+.act { display: inline-block; min-width: 1.4rem; text-align: center; font-weight: 700; color: var(--accent); }
+.act.none { color: var(--text-mute); font-weight: 400; }
+.sw { position: relative; display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-family: var(--font-mono); font-size: 0.84rem; color: var(--text); background: none; border: 0; padding: 0; }
+.sw i { width: 2.3rem; height: 1.25rem; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border-strong); position: relative; transition: background-color var(--speed); }
+.sw i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 0.85rem; height: 0.85rem; border-radius: 50%; background: var(--text-mute); transition: transform var(--speed), background-color var(--speed); }
+.sw[aria-checked="true"] i { background: var(--accent-soft); border-color: var(--accent-line); }
+.sw[aria-checked="true"] i::after { transform: translateX(1.05rem); background: var(--accent); }
+.sw:focus-visible i { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+.vstat { display: inline-flex; align-items: center; gap: 0.4rem; font-family: var(--font-mono); font-size: 0.78rem; padding: 0.25rem 0.6rem; border-radius: 99px; border: 1px solid var(--border); color: var(--text-dim); background: var(--bg-soft); }
+.vstat i { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--ok); }
+.vstat.warn { color: var(--bad); border-color: var(--bad); background: var(--bad-soft); }
+.vstat.warn i { background: var(--bad); }
+.tick { font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-mute); }
+
+/* cost chart */
+.chart { position: relative; }
+.bar-hit { fill: transparent; cursor: default; }
+.bar-hit:focus { outline: none; }
+.bar { fill: var(--accent); transition: opacity 0.15s; }
+.bar.dim { opacity: 0.45; }
+.ch-ax { font: 12px var(--font-mono); fill: var(--text-mute); }
+.ch-lab { font: 600 12.5px var(--font-mono); fill: var(--text); }
+.ch-grid { stroke: var(--border); stroke-width: 1; }
+.ch-base { stroke: var(--border-strong); stroke-width: 1; }
+
+/* pitfalls */
+.pits { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0.8rem; }
+.pit { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-soft); padding: 0.9rem 1rem; min-width: 0; }
+.pit h3 { font-size: 1rem; margin: 0 0 0.4rem; }
+.pit pre { margin: 0 0 0.55rem; padding: 0.5rem 0.6rem; background: var(--term-bg); color: #d6dde6; border-radius: 7px; font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pit p { font-size: 0.88rem; color: var(--text-dim); margin: 0 0 0.45rem; }
+.pit p:last-child { margin-bottom: 0; }
+.pit p b { color: var(--text); font-weight: 600; }
+.src { display: grid; gap: 0.5rem; max-width: 86ch; color: var(--text-dim); padding-left: 1.1rem; }
+.src li::marker { color: var(--text-mute); }
+
+@media (max-width: 920px) {
+    .sys, .vio, .two { grid-template-columns: minmax(0, 1fr); }
+    .panel { min-height: 0; }
+}
+@media (max-width: 640px) {
+    .c-visual { padding: 0.8rem; }
+    .swipe { display: block; }
+    .trig th:nth-child(1), .trig td:nth-child(1) { padding-left: 0.2rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .flow { animation: none; }
+}
+</style>
+</head>
+<body>
+
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+    <div class="container header-inner">
+        <a class="brand" href="index.html">
+            <img src="assets/badger.png" alt="Ostim BLogic" height="26">
+            <span class="brand-name">Berk M. Kuzu</span>
+        </a>
+
+        <nav class="site-nav" id="site-nav" aria-label="Main">
+            <ul>
+                <li><a href="index.html">Home</a></li>
+                <li><a href="log.html">Log</a></li>
+                <li><a href="projects.html">Projects</a></li>
+                <li><a href="notes.html">Notes</a></li>
+                <li><a href="about.html">About</a></li>
+            </ul>
+        </nav>
+
+        <button type="button" class="icon-btn theme-toggle" aria-label="Switch theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+        </button>
+
+        <button type="button" class="icon-btn nav-toggle" aria-label="Menu" aria-expanded="false" aria-controls="site-nav">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+    </div>
+</header>
+
+<main id="main">
+
+    <section class="page-head">
+        <div class="container wide">
+            <p class="crumbs"><a href="log.html">Log</a> / ILA and VIO</p>
+            <div class="art-head">
+                <span class="eyebrow">FPGA debug &middot; Vivado 2023.2</span>
+                <h1>ILA and VIO, <span>inside a running FPGA</span></h1>
+                <p class="section-intro">
+                    Simulation tells you what your design should do. On the board, two debug
+                    cores tell you what it actually does. The <strong>ILA</strong> (Integrated
+                    Logic Analyzer) records the signals you choose at full clock speed into block
+                    RAM and stops on a trigger you describe. The <strong>VIO</strong> (Virtual
+                    Input/Output) reads slow status signals and drives control signals from your
+                    PC, like LEDs and switches that exist only on screen. Vivado builds both into
+                    the bitstream next to your logic and talks to them over the same JTAG cable
+                    that programs the FPGA. This page shows how they work, how to add them, what
+                    they cost and what usually goes wrong.
+                </p>
+                <div class="head-links">
+                    <a class="btn btn-primary" href="#ila-demo">Try the ILA model</a>
+                    <a class="btn" href="#vio-demo">Try the VIO model</a>
+                    <ul class="tags"><li>Vivado</li><li>ILA</li><li>VIO</li><li>JTAG</li><li>VHDL</li></ul>
+                </div>
+            </div>
+            <div class="stats">
+                <div class="stat"><strong>1,471 LUTs</strong><span class="stat-l">three debug cores</span><span class="stat-d">hub 473, ILA 772, VIO 226 in build B on an Artix-7 <span class="ev ev-viv">Vivado result</span></span></div>
+                <div class="stat"><strong>4.5 BRAM</strong><span class="stat-l">36 bits &times; 4,096</span><span class="stat-d">4 RAMB36 and 1 RAMB18 for one ILA&rsquo;s sample buffer <span class="ev ev-viv">Vivado result</span></span></div>
+                <div class="stat"><strong>131,072</strong><span class="stat-l">samples, at most</span><span class="stat-d">the deepest ILA buffer you can generate <span class="ev ev-doc">from the docs</span></span></div>
+                <div class="stat"><strong>500 ms</strong><span class="stat-l">VIO refresh</span><span class="stat-d">or longer is what AMD recommends: a VIO shows snapshots <span class="ev ev-doc">from the docs</span></span></div>
+                <div class="stat"><strong>2.5&times;</strong><span class="stat-l">clock rule</span><span class="stat-d">the JTAG clock must be at least this much slower than the debug hub clock <span class="ev ev-doc">from the docs</span></span></div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="why">
+        <div class="container wide">
+            <p class="kicker">01 &middot; Why</p>
+            <h2>What simulation cannot show you</h2>
+            <p class="lead">
+                A simulator shows every signal of your model at every step, but only of your
+                model: the testbench decides what the ADC, the sensor bus or the other board does.
+                On the board, the inputs, the clocks and the timing are real, and you pay for that
+                with visibility. The ILA sees only the signals you connected to it, only for as
+                many samples as its block RAM holds, and only around a moment you described in
+                advance. The VIO sees even less, but lets you push buttons that are not there.
+            </p>
+            <div class="tblwrap">
+                <table class="tbl">
+                    <thead><tr><th></th><th>Simulation</th><th>ILA</th><th>VIO</th></tr></thead>
+                    <tbody>
+                        <tr><td class="mono">sees</td><td>every signal, every step</td><td>the probes you chose, on every edge of its clock, in a window around the trigger</td><td>the probes you chose, one snapshot per refresh</td></tr>
+                        <tr><td class="mono">inputs from</td><td>your testbench</td><td>the real board</td><td>the real board, plus values you set from the PC</td></tr>
+                        <tr><td class="mono">time step</td><td>anything you like</td><td>one sample per clock</td><td>a reading every few hundred milliseconds</td></tr>
+                        <tr><td class="mono">chip cost</td><td>none</td><td>LUTs, flip-flops and block RAM</td><td>LUTs and flip-flops, no RAM</td></tr>
+                        <tr><td class="mono">to watch something else</td><td>edit, run again</td><td>triggers change at run time; new probes need a new implementation</td><td>values change at run time; new probes need a new implementation</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="prose">
+                <p>So the two cores have different jobs:</p>
+                <ul>
+                    <li><strong>ILA</strong> when something happens fast and you can describe it: a handshake that hangs, a state machine that lands in the wrong state, a burst from a real interface, a counter that wraps when it should not.</li>
+                    <li><strong>VIO</strong> for slow control and status: reset and enable from the PC, a threshold or a mode you want to change without rebuilding, a few flags and counters you want to look at now and then.</li>
+                    <li><strong>Neither</strong> for timing failures. The cores add logic and routing of their own, and AMD&rsquo;s debug guide says plainly not to use them to debug timing problems <span class="ev ev-doc">from the docs</span>. Close timing first.</li>
+                </ul>
+            </div>
+            <p class="c-plain"><b>In plain words</b><span>Simulate first. Bring in the ILA when the bug only lives on the real board, and the VIO when you want buttons and LEDs you do not have.</span></p>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="path">
+        <div class="container wide">
+            <p class="kicker">02 &middot; The path</p>
+            <h2>From your signal to your screen</h2>
+            <p class="lead">
+                The JTAG port of a 7-series FPGA can lend one of its user scan chains to the
+                fabric through a <code>BSCANE2</code> primitive. Vivado puts a <strong>debug
+                hub</strong> behind that chain and hangs every ILA and VIO on the hub, so one cable
+                programs the device and talks to all the cores. Click a block to see what it does.
+            </p>
+            <div class="c-visual">
+                <div class="sys">
+                    <div>
+                        <div class="figwrap" id="sys-fig"></div>
+                        <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                    </div>
+                    <aside class="panel" id="sys-panel" aria-live="polite">
+                        <noscript><p>The figures on this page are drawn with JavaScript. The text around them explains the same things.</p></noscript>
+                    </aside>
+                </div>
+                <p class="cap"><b>Figure 1.</b> The debug path of build B, the design measured on this page: a 32-bit counter with an ILA and a VIO on one 100&nbsp;MHz clock. The dashed lines are probes.</p>
+            </div>
+
+            <h3>The probes file</h3>
+            <div class="prose">
+                <p>
+                    The <code>.ltx</code> file is how Vivado puts names on the wires. It is written
+                    during implementation, or by <code>write_debug_probes</code>, and you give it to
+                    the Hardware Manager together with the bitstream <span class="ev ev-doc">from the docs</span>.
+                    For build B it is JSON; here are a few of its lines, condensed:
+                </p>
+            </div>
+            <div class="two">
+                <div>
+                    <p class="code-h"><span>top_hdl.ltx &middot; the ILA and one of its probes</span><span class="ev ev-viv">Vivado result</span></p>
+<pre class="code" data-lang="json">{ "type": "ILA_V3", "name": "u_ila",
+  "core_location": { "user_chain": 1, "slave_index": 0,
+                     "bscan_switch_index": 0 },
+  "pins": [ ...
+    { "name": "probe2", "type": "DATA_TRIGGER",
+      "direction": "IN", "isVector": false,
+      "nets": [ { "name": "hit_s", "isBus": false } ] },
+  ... ] }</pre>
+                </div>
+                <div>
+                    <p class="code-h"><span>top_hdl.ltx &middot; a state register synthesis found</span><span class="ev ev-viv">Vivado result</span></p>
+<pre class="code" data-lang="json">{ "name": "u_core/state[1]",
+  "state_reg": [ {
+    "name": "u_core/FSM_sequential_st_reg[1]",
+    "states": [ { "name": "run",  "val": "01" },
+                { "name": "hold", "val": "10" },
+                { "name": "idle", "val": "00" },
+                { "name": "iSTATE", "val": "11" } ] } ] }</pre>
+                </div>
+            </div>
+            <div class="prose">
+                <p>
+                    Each core has an address on the hub (the VIO of this build sits at slave index 1),
+                    each probe port lists the nets it carries, and synthesis even recorded the encoding of
+                    the state machine it found. The names are <em>net</em> names from the netlist, not
+                    always the names in your HDL: in this build the ILA&rsquo;s counter probe is called
+                    <code>count_s_1</code>, while the VIO&rsquo;s is <code>count_s</code>. And the file has
+                    to belong to the bitstream on the chip: when a core does not show up after
+                    programming, AMD&rsquo;s checklist starts with the right <code>.bit</code> and the
+                    <code>.ltx</code> that matches it <span class="ev ev-doc">from the docs</span>.
+                </p>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="ila">
+        <div class="container wide">
+            <p class="kicker">03 &middot; The ILA</p>
+            <h2>A logic analyzer built from block RAM</h2>
+            <p class="lead">
+                On every edge of its clock the ILA takes one sample, all probe bits side by side,
+                and writes it into a circular buffer in block RAM. Comparators on each probe decide
+                when the trigger condition is met. After the trigger, the ILA keeps writing until
+                the samples after it fill the rest of the window, then stops and waits for the PC
+                to read the buffer over JTAG.
+            </p>
+            <div class="c-visual">
+                <div class="figwrap" id="ila-fig"></div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 2.</b> Inside the ILA of build B: four probes, 36 bits per sample, 4,096 samples. Optional parts are dashed. Below, one capture window: <code>CONTROL.TRIGGER_POSITION</code> samples before the trigger, the trigger sample itself, and the rest after it.</p>
+            </div>
+            <div class="prose">
+                <ul>
+                    <li><strong>Probes.</strong> Up to 1,024 probe ports, each 1 to 4,096 bits wide, at most 65,536 bits in all; the IP customization dialog offers 64 ports, more need the Tcl flow <span class="ev ev-doc">from the docs</span>. A port is a vector even when it is one bit wide: <code>probe2 : in std_logic_vector(0 downto 0)</code>.</li>
+                    <li><strong>Depth.</strong> 1,024 to 131,072 samples, a power of two, fixed when the core is built. At run time <code>CONTROL.DATA_DEPTH</code> can shorten a capture to any smaller power of two <span class="ev ev-doc">from the docs</span>.</li>
+                    <li><strong>Data or trigger.</strong> A probe can be stored, used for triggering, or both, which is the default <span class="ev ev-doc">from the docs</span>. A trigger-only probe is not stored.</li>
+                    <li><strong>The clock.</strong> The ILA samples on the clock you connect to <code>clk</code>, which should be the clock of the logic you probe. It must keep running: AMD lists GT clocks such as <code>RXOUTCLK</code> as examples of clocks that are not free-running <span class="ev ev-doc">from the docs</span>. Signals from another clock domain need their own ILA.</li>
+                    <li><strong>Timing help.</strong> Up to six input pipe stages register the probes before the comparators and the buffer <span class="ev ev-doc">from the docs</span>, at the cost of more flip-flops.</li>
+                </ul>
+            </div>
+
+            <h3 id="ila-demo">Try it: arm the trigger</h3>
+            <p class="hint">
+                A model of the ILA of build B watching the counter. In <code>RUN</code> the counter
+                counts; when <code>count[15:0]</code> equals the threshold (here <code>0x00FF</code>)
+                it pulses <code>hit_s</code> for one cycle and rests 16 cycles in <code>HOLD</code>.
+                Pick the comparators, choose where the trigger sits, and run. The window is 32 or 64
+                samples so that it fits on screen; a real ILA is built with at least 1,024.
+                <span class="ev ev-sim">browser model</span>
+            </p>
+            <div class="c-visual" id="ilam">
+                <noscript><p>This model needs JavaScript.</p></noscript>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="triggers">
+        <div class="container wide">
+            <p class="kicker">04 &middot; Triggers</p>
+            <h2>Describing the moment you want</h2>
+            <p class="lead">
+                Everything about the trigger is set at run time, without a rebuild: the operators,
+                the values, how the comparators combine and where the trigger sits in the window.
+                Only the hardware behind it is fixed when the core is built: how many comparators
+                each probe has (1 to 16), and whether capture control and the advanced trigger
+                exist at all <span class="ev ev-doc">from the docs</span>.
+            </p>
+            <div class="two">
+                <div>
+                    <p class="h4">A comparator value, in binary</p>
+                    <div class="tblwrap">
+                        <table class="tbl">
+                            <thead><tr><th>Letter</th><th>Means</th></tr></thead>
+                            <tbody>
+                                <tr><td class="mono">0, 1</td><td>the bit is low, high</td></tr>
+                                <tr><td class="mono">X</td><td>don&rsquo;t care; in hexadecimal one <code>X</code> covers four bits</td></tr>
+                                <tr><td class="mono">R</td><td>rising: 0 in the previous sample, 1 in this one</td></tr>
+                                <tr><td class="mono">F</td><td>falling: 1, then 0</td></tr>
+                                <tr><td class="mono">B</td><td>either transition</td></tr>
+                                <tr><td class="mono">N</td><td>no transition</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="note">Operators: <code>==</code> <code>!=</code> <code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code>. Patterns and edges go with equal and not equal; the other four compare numbers. Values can be written in binary, hex, octal, or unsigned or signed decimal. <span class="ev ev-doc">from the docs</span></p>
+                </div>
+                <div>
+                    <p class="h4">How comparators combine &middot; <code>CONTROL.TRIGGER_CONDITION</code></p>
+                    <div class="tblwrap">
+                        <table class="tbl">
+                            <thead><tr><th>Value</th><th>The trigger condition is true when</th></tr></thead>
+                            <tbody>
+                                <tr><td class="mono">AND</td><td>all participating comparators are true</td></tr>
+                                <tr><td class="mono">OR</td><td>at least one is true</td></tr>
+                                <tr><td class="mono">NAND</td><td>at least one is false</td></tr>
+                                <tr><td class="mono">NOR</td><td>all are false</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="note">When two or more debug probes share one physical probe port of the ILA, only AND and NAND work. <code>CONTROL.TRIGGER_MODE</code> chooses between this basic trigger, the advanced trigger and the <code>trig_in</code> port, or an OR of a trigger and <code>trig_in</code>. <span class="ev ev-doc">from the docs</span></p>
+                </div>
+            </div>
+
+            <h3>Position, depth and windows</h3>
+            <div class="prose">
+                <p>
+                    <code>CONTROL.TRIGGER_POSITION</code> is the number of the trigger sample in the window:
+                    0 keeps only what comes after the trigger, depth&nbsp;&minus;&nbsp;1 only what came
+                    before. After you run the trigger, the ILA first fills the samples that go before it
+                    (status <strong>Pre-Trigger</strong>) and only then starts looking for it
+                    (<strong>Waiting for Trigger</strong>), so an event during Pre-Trigger is not seen.
+                    Then it fills the rest (<strong>Post-Trigger</strong>) and stops (<strong>Full</strong>)
+                    <span class="ev ev-doc">from the docs</span>.
+                </p>
+                <p>
+                    <code>CONTROL.WINDOW_COUNT</code> splits the buffer into several shorter windows, each
+                    filled on its own trigger, so one run can catch several events; whatever happens
+                    between two windows is lost. <strong>Run Trigger Immediate</strong> captures at once,
+                    whatever the settings: a quick way to see that the design and its clock are alive.
+                    <strong>Auto Re-Trigger</strong> arms the core again after every upload, and the
+                    cycles between two captures are not seen <span class="ev ev-doc">from the docs</span>.
+                </p>
+            </div>
+
+            <h3>Capture control: store only what matters</h3>
+            <div class="prose">
+                <p>
+                    Normally the ILA stores a sample on every clock (capture mode <code>ALWAYS</code>).
+                    Built with capture control (Storage Qualification, <code>C_EN_STRG_QUAL</code>), it can
+                    store only the clocks on which a capture condition is true (<code>BASIC</code>), for
+                    example only the cycles where a valid strobe is high. The same buffer then covers far
+                    more time, and the clocks in between are simply not recorded
+                    <span class="ev ev-doc">from the docs</span>.
+                </p>
+            </div>
+            <div class="c-visual">
+                <div class="figwrap" id="cap-fig"></div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 3.</b> The same bus with eight samples of buffer. <code>ALWAYS</code> fills it in eight clocks; <code>BASIC</code> with the capture condition <code>valid == 1</code> keeps only the clocks that carry data. Set with <code>set_property CONTROL.CAPTURE_MODE BASIC [get_hw_ilas hw_ila_1]</code>.</p>
+            </div>
+
+            <h3>The advanced trigger: a small state machine</h3>
+            <div class="prose">
+                <p>
+                    Built with the advanced trigger (<code>C_ADV_TRIGGER</code>), the ILA runs a trigger
+                    state machine that you write in a small language and load from a <code>.tsm</code>
+                    file: up to 16 states, one-, two- or three-way branches, four 16-bit counters and four
+                    flags. Every probe condition uses one of that probe&rsquo;s comparators, a counter has
+                    a single comparator, so it can appear in only one condition of a program, and the edge
+                    values R, F, B and N work only on 1-bit probes <span class="ev ev-doc">from the docs</span>.
+                    This program, for an ILA on the probes of build C but built with the advanced trigger,
+                    triggers on the first hit after the counter has been stopped and started again:
+                </p>
+            </div>
+            <div class="two">
+                <div>
+                    <p class="code-h"><span>first_hit.tsm</span></p>
+<pre class="code" data-lang="tsm"># Trigger on the first hit after a restart.
+state wait_idle:
+    if (state_s == 2'b00) then
+        goto wait_run;
+    else
+        goto wait_idle;
+    endif
+
+state wait_run:
+    if (state_s == 2'b01) then
+        goto wait_hit;
+    else
+        goto wait_run;
+    endif
+
+state wait_hit:
+    if (hit_s == 1'bR) then
+        goto fire;
+    else
+        goto wait_hit;
+    endif
+
+state fire:
+    trigger;</pre>
+                </div>
+                <div class="prose">
+                    <p>
+                        <code>state_s</code> is used in two conditions, so its probe needs at least two
+                        comparators; <code>hit_s</code> needs one. Each state waits in place until its
+                        condition holds. A trigger only on <code>hit_s == 1'bR</code> would fire on any hit,
+                        including the thousands that come long after the restart.
+                    </p>
+                    <p>
+                        Two more features are set up ahead of time. <strong>Trigger at startup</strong>
+                        stores the trigger settings in the bitstream, so the ILA is armed the moment the
+                        device configures, before the Hardware Manager could ever connect:
+                    </p>
+<pre class="code" data-lang="tcl"># with the device programmed and the trigger set up
+run_hw_ila -file ila_trig.tas [get_hw_ilas hw_ila_1]
+# then, in the routed design (the ILA must not be flattened)
+apply_hw_ila_trigger ila_trig.tas
+write_bitstream trig_at_startup.bit</pre>
+                    <p>
+                        <strong>Cross-triggering</strong> uses the optional <code>trig_in</code> and
+                        <code>trig_out</code> ports, enabled when the core is generated and wired in your
+                        HDL, to let one ILA trigger another or a processor <span class="ev ev-doc">from the docs</span>.
+                    </p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="vio">
+        <div class="container wide">
+            <p class="kicker">05 &middot; The VIO</p>
+            <h2>Switches and LEDs that live on your PC</h2>
+            <p class="lead">
+                The VIO registers its input probes on its clock and lets the PC read them, and it
+                drives its output probes with values the PC writes. There is no RAM inside, so the
+                PC sees snapshots: one reading per refresh, typically every half second or so. To
+                make up for that, every input has an <strong>activity detector</strong> that
+                remembers whether a bit rose, fell or both since it was last read.
+            </p>
+            <div class="c-visual">
+                <div class="figwrap" id="vio-fig"></div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 4.</b> The VIO reads its inputs once per refresh period. A pulse between two readings never shows up as a value, but the activity detector catches it. An output changes when the PC writes it and keeps its value until the next write.</p>
+            </div>
+            <div class="prose">
+                <ul>
+                    <li><strong>Size.</strong> Up to 256 input and 256 output probes, each 1 to 256 bits wide; the customization dialog offers 64 of each. Its clock can run at up to 250&nbsp;MHz, and should be the clock of the logic on its probes <span class="ev ev-doc">from the docs</span>.</li>
+                    <li><strong>Initial values.</strong> Each output gets one, in hexadecimal with a <code>0x</code> prefix. It applies as soon as the device is configured, and <code>reset_hw_vio_outputs</code> puts it back <span class="ev ev-doc">from the docs</span>. Build B starts with <code>rst_v = 0x1</code>, <code>en_v = 0x0</code> and <code>thr = 0x00FF</code>, so the counter waits in reset until you release it.</li>
+                    <li><strong>Refresh.</strong> <code>CORE_REFRESH_RATE_MS</code> sets the period; 0 stops the automatic readings, very small values make the IDE sluggish, and AMD recommends 500&nbsp;ms or longer <span class="ev ev-doc">from the docs</span>.</li>
+                    <li><strong>Activity.</strong> Arrows: &uarr; rose, &darr; fell, &varr; both. They stay for 8 readings (Short), 80 (Long) or until you reset them (Infinite), set by <code>ACTIVITY_PERSISTENCE</code> <span class="ev ev-doc">from the docs</span>.</li>
+                    <li><strong>Status.</strong> <em>OK &ndash; Outputs Reset</em> while the outputs hold their initial values, <em>OK</em> after you change them, and <em>Outputs out-of-sync</em> when the core and the IDE disagree: after a reset of the outputs, a reprogramming, or another Vivado writing them <span class="ev ev-doc">from the docs</span>.</li>
+                </ul>
+            </div>
+
+            <h3 id="vio-demo">Try it: a VIO dashboard</h3>
+            <p class="hint">
+                A model of the VIO of build B on the same counter, clocked at 100&nbsp;MHz. Release
+                the reset, enable the counter and watch what a snapshot every refresh can and cannot
+                tell you. <span class="ev ev-sim">browser model</span>
+            </p>
+            <div class="c-visual" id="viom">
+                <noscript><p>This model needs JavaScript.</p></noscript>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="add">
+        <div class="container wide">
+            <p class="kicker">06 &middot; Adding them</p>
+            <h2>Two ways to put them in</h2>
+            <p class="lead">
+                Either you instantiate the cores in your HDL like any other IP, or you mark nets
+                for debug and let Vivado insert an ILA into the synthesized netlist. The VIO only
+                comes the first way <span class="ev ev-doc">from the docs</span>. Build B on this
+                page used the first, build C the second.
+            </p>
+
+            <h3>1. Instantiate the IP</h3>
+            <div class="prose">
+                <p>Generate the cores from the IP catalog, or with Tcl. These are the settings of build B:</p>
+            </div>
+            <p class="code-h"><span>build B &middot; generate the two cores</span><span class="ev ev-viv">ran in Vivado 2023.2</span></p>
+<pre class="code" data-lang="tcl">create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_0
+set_property -dict [list CONFIG.C_NUM_OF_PROBES {4} CONFIG.C_DATA_DEPTH {4096} \
+  CONFIG.C_PROBE0_WIDTH {32} CONFIG.C_PROBE1_WIDTH {2} \
+  CONFIG.C_PROBE2_WIDTH {1} CONFIG.C_PROBE3_WIDTH {1}] [get_ips ila_0]
+
+create_ip -name vio -vendor xilinx.com -library ip -version 3.0 -module_name vio_0
+set_property -dict [list CONFIG.C_NUM_PROBE_IN {2} CONFIG.C_NUM_PROBE_OUT {3} \
+  CONFIG.C_PROBE_IN0_WIDTH {2} CONFIG.C_PROBE_IN1_WIDTH {32} \
+  CONFIG.C_PROBE_OUT0_WIDTH {1} CONFIG.C_PROBE_OUT1_WIDTH {1} CONFIG.C_PROBE_OUT2_WIDTH {16} \
+  CONFIG.C_PROBE_OUT0_INIT_VAL {0x1} CONFIG.C_PROBE_OUT1_INIT_VAL {0x0} \
+  CONFIG.C_PROBE_OUT2_INIT_VAL {0x00FF}] [get_ips vio_0]
+generate_target all [get_ips]
+synth_ip [get_ips]</pre>
+            <div class="prose">
+                <p>
+                    Vivado writes a component declaration for each core (<code>ila_0.vho</code>,
+                    <code>vio_0.vho</code>). Every probe is a <code>std_logic_vector</code>, even a 1-bit
+                    one, so a single <code>std_logic</code> goes in through an index, or through a
+                    one-element vector signal like <code>rst_v</code>:
+                </p>
+            </div>
+            <p class="code-h"><span>top_hdl.vhd &middot; build B</span><span class="ev ev-viv">ran in Vivado 2023.2</span></p>
+<pre class="code" data-lang="vhdl">signal rst_v   : std_logic_vector(0 downto 0);   -- from the VIO
+signal en_v    : std_logic_vector(0 downto 0);
+signal thr     : std_logic_vector(15 downto 0);
+signal count_s : std_logic_vector(31 downto 0);
+signal state_s : std_logic_vector(1 downto 0);
+signal hit_s   : std_logic;
+...
+u_core : entity work.demo_core
+  port map (clk => sys_clk, rst => rst_v(0), en => en_v(0), threshold => thr,
+            count => count_s, state => state_s, hit => hit_s);
+
+u_vio : vio_0
+  port map (clk => sys_clk, probe_in0 => state_s, probe_in1 => count_s,
+            probe_out0 => rst_v, probe_out1 => en_v, probe_out2 => thr);
+
+u_ila : ila_0
+  port map (clk => sys_clk, probe0 => count_s, probe1 => state_s,
+            probe2(0) => hit_s, probe3 => rst_v);</pre>
+
+            <h3>2. Mark the nets, then insert</h3>
+            <div class="prose">
+                <p>
+                    Put <code>mark_debug</code> on the signals, synthesize, open the synthesized design and
+                    run <strong>Set Up Debug</strong>. The wizard finds the clock domain of each marked net
+                    and inserts one ILA per clock domain <span class="ev ev-doc">from the docs</span>. Under
+                    it are Tcl debug commands that you can also put in a constraints file or run as a
+                    script, as build C did:
+                </p>
+            </div>
+            <div class="two">
+                <div>
+                    <p class="code-h"><span>top_md.vhd &middot; build C</span><span class="ev ev-viv">ran in Vivado 2023.2</span></p>
+<pre class="code" data-lang="vhdl">signal count_s : std_logic_vector(31 downto 0);
+signal state_s : std_logic_vector(1 downto 0);
+signal hit_s   : std_logic;
+
+attribute mark_debug : string;
+attribute mark_debug of count_s : signal is "true";
+attribute mark_debug of state_s : signal is "true";
+attribute mark_debug of hit_s   : signal is "true";</pre>
+                    <div class="prose">
+                        <p>
+                            After synthesis all 35 marked nets were still in the netlist, including
+                            <code>count_s[31:28]</code>, which nothing in this design reads
+                            <span class="ev ev-viv">Vivado result</span>. The bits a debug core will
+                            need must be marked before synthesis, or they may be gone.
+                        </p>
+                    </div>
+                </div>
+                <div>
+                    <p class="code-h"><span>build C &middot; insert an ILA after synth_design</span><span class="ev ev-viv">ran in Vivado 2023.2</span></p>
+<pre class="code" data-lang="tcl"># condensed from the build script
+create_debug_core u_ila_0 ila
+set_property C_DATA_DEPTH 4096 [get_debug_cores u_ila_0]
+set_property port_width 1 [get_debug_ports u_ila_0/clk]
+connect_debug_port u_ila_0/clk [get_nets sys_clk_IBUF_BUFG]
+
+# probe bit i gets the i-th net of the list, so build it in order
+set cnt {}
+for {set i 0} {$i &lt; 32} {incr i} {
+    lappend cnt [get_nets "count_s\[$i\]"]
+}
+set_property port_width 32 [get_debug_ports u_ila_0/probe0]
+connect_debug_port u_ila_0/probe0 $cnt
+
+create_debug_port u_ila_0 probe
+set_property port_width 2 [get_debug_ports u_ila_0/probe1]
+connect_debug_port u_ila_0/probe1 \
+    [list [get_nets {state_s[0]}] [get_nets {state_s[1]}]]
+create_debug_port u_ila_0 probe
+set_property port_width 1 [get_debug_ports u_ila_0/probe2]
+connect_debug_port u_ila_0/probe2 [get_nets hit_s]
+
+opt_design                 ;# Vivado inserts the debug hub here
+write_debug_probes top_md.ltx</pre>
+                </div>
+            </div>
+            <div class="tblwrap">
+                <table class="tbl">
+                    <thead><tr><th></th><th>Instantiate in HDL</th><th>Mark and insert</th></tr></thead>
+                    <tbody>
+                        <tr><td class="mono">cores</td><td>ILA, VIO and the other debug IP</td><td>ILA only</td></tr>
+                        <tr><td class="mono">your HDL</td><td>instances, signals, ports</td><td>an attribute, or nothing if you mark nets in the netlist</td></tr>
+                        <tr><td class="mono">to probe another net</td><td>edit the HDL, synthesize again</td><td>edit the debug cores, implement again; synthesize again only if you changed <code>mark_debug</code> in HDL</td></tr>
+                        <tr><td class="mono">trig_in, trig_out</td><td>yes</td><td>only with netlist change commands; AMD suggests the HDL way for them</td></tr>
+                        <tr><td class="mono">the setup lives in</td><td>the HDL</td><td>debug commands in a constraints file or a Tcl script</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="use">
+        <div class="container wide">
+            <p class="kicker">07 &middot; Using them</p>
+            <h2>Program, arm, read</h2>
+            <p class="lead">
+                After implementation Vivado writes the bitstream and the probes file. In the
+                Hardware Manager you program the device, the cores appear under it, and each ILA
+                gets a dashboard with its trigger setup, its status and a waveform window, each VIO
+                a dashboard with its probes. Every button is a Tcl command, so a whole session can
+                be a script.
+            </p>
+            <div class="c-visual">
+                <div class="figwrap" id="flow-fig"></div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 5.</b> The debug flow. Everything after programming happens while the design runs; only a change of probes sends you back to the left.</p>
+            </div>
+            <div class="c-visual">
+                <div class="figwrap">
+<svg class="fig" viewBox="0 0 900 252" role="img" style="min-width:720px" aria-label="Waveform of one capture: count_s counts from 0F8 to 0FF, hit_s pulses at the trigger, state_s is HOLD for 16 samples, then the count goes on">
+<rect class="wv-bg" x="0.5" y="0.5" width="899" height="251" rx="8"/>
+<text class="wv-ax" x="16" y="30">Name</text>
+<text class="wv-ax" x="140" y="30">Value</text>
+<text class="wv-ax" x="230" y="30">sample</text>
+<path class="wv-grid" d="M12 38H888"/>
+<path class="wv-grid" d="M130 12V240"/>
+<text class="wv-name" x="16" y="88">count_s[31:0]</text>
+<text class="wv-t" x="140" y="88">00000100</text>
+<text class="wv-name" x="16" y="132">state_s[1:0]</text>
+<text class="wv-t" x="140" y="132">RUN</text>
+<text class="wv-name" x="16" y="176">hit_s</text>
+<text class="wv-t" x="140" y="176">0</text>
+<text class="wv-name" x="16" y="220">rst_v</text>
+<text class="wv-t" x="140" y="220">0</text>
+<text class="wv-ax" x="230" y="50" text-anchor="middle">0</text>
+<path class="wv-grid" d="M230 58V236"/>
+<text class="wv-ax" x="312" y="50" text-anchor="middle">4</text>
+<path class="wv-grid" d="M312 58V236"/>
+<text class="wv-ax" x="394" y="50" text-anchor="middle">8</text>
+<path class="wv-grid" d="M394 58V236"/>
+<text class="wv-ax" x="476" y="50" text-anchor="middle">12</text>
+<path class="wv-grid" d="M476 58V236"/>
+<text class="wv-ax" x="558" y="50" text-anchor="middle">16</text>
+<path class="wv-grid" d="M558 58V236"/>
+<text class="wv-ax" x="640" y="50" text-anchor="middle">20</text>
+<path class="wv-grid" d="M640 58V236"/>
+<text class="wv-ax" x="722" y="50" text-anchor="middle">24</text>
+<path class="wv-grid" d="M722 58V236"/>
+<text class="wv-ax" x="804" y="50" text-anchor="middle">28</text>
+<path class="wv-grid" d="M804 58V236"/>
+<text class="wv-ax" x="886" y="50" text-anchor="middle">32</text>
+<path class="wv-grid" d="M886 58V236"/>
+<path class="wv-bus" d="M230 84L233 74H247.5L250.5 84L247.5 94H233Z"/>
+<text class="wv-t wv-sm" x="240.2" y="87.5" text-anchor="middle">0F8</text>
+<path class="wv-bus" d="M250.5 84L253.5 74H268L271 84L268 94H253.5Z"/>
+<text class="wv-t wv-sm" x="260.8" y="87.5" text-anchor="middle">0F9</text>
+<path class="wv-bus" d="M271 84L274 74H288.5L291.5 84L288.5 94H274Z"/>
+<text class="wv-t wv-sm" x="281.2" y="87.5" text-anchor="middle">0FA</text>
+<path class="wv-bus" d="M291.5 84L294.5 74H309L312 84L309 94H294.5Z"/>
+<text class="wv-t wv-sm" x="301.8" y="87.5" text-anchor="middle">0FB</text>
+<path class="wv-bus" d="M312 84L315 74H329.5L332.5 84L329.5 94H315Z"/>
+<text class="wv-t wv-sm" x="322.2" y="87.5" text-anchor="middle">0FC</text>
+<path class="wv-bus" d="M332.5 84L335.5 74H350L353 84L350 94H335.5Z"/>
+<text class="wv-t wv-sm" x="342.8" y="87.5" text-anchor="middle">0FD</text>
+<path class="wv-bus" d="M353 84L356 74H370.5L373.5 84L370.5 94H356Z"/>
+<text class="wv-t wv-sm" x="363.2" y="87.5" text-anchor="middle">0FE</text>
+<path class="wv-bus" d="M373.5 84L376.5 74H391L394 84L391 94H376.5Z"/>
+<text class="wv-t wv-sm" x="383.8" y="87.5" text-anchor="middle">0FF</text>
+<path class="wv-bus" d="M394 84L397 74H739.5L742.5 84L739.5 94H397Z"/>
+<text class="wv-t" x="568.2" y="87.5" text-anchor="middle">0x00000100</text>
+<path class="wv-bus" d="M742.5 84L745.5 74H760L763 84L760 94H745.5Z"/>
+<text class="wv-t wv-sm" x="752.8" y="87.5" text-anchor="middle">101</text>
+<path class="wv-bus" d="M763 84L766 74H780.5L783.5 84L780.5 94H766Z"/>
+<text class="wv-t wv-sm" x="773.2" y="87.5" text-anchor="middle">102</text>
+<path class="wv-bus" d="M783.5 84L786.5 74H801L804 84L801 94H786.5Z"/>
+<text class="wv-t wv-sm" x="793.8" y="87.5" text-anchor="middle">103</text>
+<path class="wv-bus" d="M804 84L807 74H821.5L824.5 84L821.5 94H807Z"/>
+<text class="wv-t wv-sm" x="814.2" y="87.5" text-anchor="middle">104</text>
+<path class="wv-bus" d="M824.5 84L827.5 74H842L845 84L842 94H827.5Z"/>
+<text class="wv-t wv-sm" x="834.8" y="87.5" text-anchor="middle">105</text>
+<path class="wv-bus" d="M845 84L848 74H862.5L865.5 84L862.5 94H848Z"/>
+<text class="wv-t wv-sm" x="855.2" y="87.5" text-anchor="middle">106</text>
+<path class="wv-bus" d="M865.5 84L868.5 74H883L886 84L883 94H868.5Z"/>
+<text class="wv-t wv-sm" x="875.8" y="87.5" text-anchor="middle">107</text>
+<path class="wv-bus" d="M230 128L233 118H391L394 128L391 138H233Z"/>
+<text class="wv-t" x="312" y="131.5" text-anchor="middle">RUN</text>
+<path class="wv-bus" d="M394 128L397 118H719L722 128L719 138H397Z"/>
+<text class="wv-t" x="558" y="131.5" text-anchor="middle">HOLD</text>
+<path class="wv-bus" d="M722 128L725 118H883L886 128L883 138H725Z"/>
+<text class="wv-t" x="804" y="131.5" text-anchor="middle">RUN</text>
+<path class="wv-bit" d="M230 182H394V162H414.5V182H886"/>
+<path class="wv-bit" d="M230 226H886"/>
+<path class="wv-trig" d="M394 40V240"/>
+<text class="wv-trigt" x="398" y="66">T</text>
+<path class="wv-cur" d="M722 40V240"/>
+<text class="wv-ax" x="726" y="66">cursor</text>
+</svg>
+                </div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 6.</b> One capture of the counter in the style of Vivado&rsquo;s waveform window: trigger <code>hit_s == R</code>, trigger position 8, a 32-sample window. Drawn from the RTL with the threshold at <code>0x00FF</code>, the VIO&rsquo;s initial value; not captured on a board. Sample 7 is the last count in <code>RUN</code>; the hit and the 16 cycles of <code>HOLD</code> follow.</p>
+            </div>
+            <div class="two">
+                <div>
+                    <p class="code-h"><span>an ILA session in Tcl</span></p>
+<pre class="code" data-lang="tcl">open_hw_manager
+connect_hw_server -url localhost:3121
+open_hw_target
+set dev [lindex [get_hw_devices] 0]
+current_hw_device $dev
+set_property PROGRAM.FILE {top_hdl.bit} $dev
+set_property PROBES.FILE  {top_hdl.ltx} $dev
+program_hw_devices $dev
+refresh_hw_device $dev
+
+# trigger on the rising edge of hit_s, 8 samples before it
+set ila [get_hw_ilas hw_ila_1]
+set_property CONTROL.TRIGGER_POSITION 8 $ila
+set_property COMPARE_VALUE.0 eq1'bR \
+    [get_hw_probes hit_s -of_objects $ila]
+run_hw_ila $ila
+wait_on_hw_ila $ila
+
+# read the buffer, show it, keep a copy
+current_hw_ila_data [upload_hw_ila_data $ila]
+display_hw_ila_data [current_hw_ila_data]
+write_hw_ila_data -csv_file capture.csv [current_hw_ila_data]</pre>
+                </div>
+                <div>
+                    <p class="code-h"><span>a VIO session in Tcl</span></p>
+<pre class="code" data-lang="tcl">set vio [get_hw_vios hw_vio_1]
+
+# release the reset, enable the counter
+set_property OUTPUT_VALUE 0 [get_hw_probes rst_v -of_objects $vio]
+set_property OUTPUT_VALUE 1 [get_hw_probes en_v -of_objects $vio]
+commit_hw_vio $vio
+
+# one reading, by hand
+refresh_hw_vio $vio
+get_property INPUT_VALUE [get_hw_probes count_s -of_objects $vio]
+
+# read every second, keep activity for 80 readings
+set_property CORE_REFRESH_RATE_MS 1000 $vio
+set_property ACTIVITY_PERSISTENCE LONG \
+    [get_hw_probes state_s -of_objects $vio]
+
+# back to the initial values, then make the IDE agree
+reset_hw_vio_outputs $vio
+refresh_hw_vio -update_output_values $vio</pre>
+                    <div class="prose">
+                        <p>
+                            Writing is two steps, set the property, then <code>commit_hw_vio</code>; reading
+                            is two steps the other way, <code>refresh_hw_vio</code>, then read
+                            <code>INPUT_VALUE</code> <span class="ev ev-doc">from the docs</span>. The
+                            dashboard does the same when you type a value or when its refresh timer runs.
+                        </p>
+                        <p>
+                            UG908 writes the last line as <code>-update_output_values 1</code>, but
+                            <code>help -syntax refresh_hw_vio</code> in Vivado 2023.2 lists the option
+                            without a value, so it is written that way here
+                            <span class="ev ev-viv">Vivado result</span>.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="cost">
+        <div class="container wide">
+            <p class="kicker">08 &middot; Cost</p>
+            <h2>What they cost</h2>
+            <p class="lead">
+                Numbers from Vivado 2023.2 for an XC7A100T (<code>xc7a100tfgg484-2</code>), placed
+                and routed with one 100&nbsp;MHz clock. The design under test is the counter of the
+                models above, 15 LUTs and 35 flip-flops on its own. For scale, the device has 63,400
+                LUTs, 126,800 flip-flops and 135 RAMB36 tiles. <span class="ev ev-viv">Vivado result</span>
+            </p>
+            <div class="tblwrap">
+                <table class="tbl">
+                    <thead><tr><th>Build</th><th>What it holds</th><th class="num">LUTs</th><th class="num">FFs</th><th class="num">RAMB36</th><th class="num">RAMB18</th><th class="num">WNS</th></tr></thead>
+                    <tbody>
+                        <tr><td class="mono">A</td><td>the counter alone</td><td class="num">15</td><td class="num">35</td><td class="num">0</td><td class="num">0</td><td class="num">6.817 ns</td></tr>
+                        <tr><td class="mono">B</td><td>ILA (36 bits &times; 4,096) and VIO, instantiated in HDL</td><td class="num">1,485</td><td class="num">2,606</td><td class="num">4</td><td class="num">1</td><td class="num">4.784 ns</td></tr>
+                        <tr class="sub"><td colspan="2">debug hub</td><td class="num">473</td><td class="num">753</td><td class="num">0</td><td class="num">0</td><td></td></tr>
+                        <tr class="sub"><td colspan="2">ILA</td><td class="num">772</td><td class="num">1,336</td><td class="num">4</td><td class="num">1</td><td></td></tr>
+                        <tr class="sub"><td colspan="2">VIO (34 bits in, 18 out)</td><td class="num">226</td><td class="num">478</td><td class="num">0</td><td class="num">0</td><td></td></tr>
+                        <tr class="sub"><td colspan="2">the counter</td><td class="num">15</td><td class="num">39</td><td class="num">0</td><td class="num">0</td><td></td></tr>
+                        <tr><td class="mono">C</td><td>ILA (35 bits &times; 4,096), inserted after synthesis</td><td class="num">1,200</td><td class="num">2,066</td><td class="num">4</td><td class="num">0</td><td class="num">5.236 ns</td></tr>
+                        <tr class="sub"><td colspan="2">debug hub</td><td class="num">448</td><td class="num">741</td><td class="num">0</td><td class="num">0</td><td></td></tr>
+                        <tr class="sub"><td colspan="2">ILA</td><td class="num">737</td><td class="num">1,286</td><td class="num">4</td><td class="num">0</td><td></td></tr>
+                        <tr class="sub"><td colspan="2">the counter</td><td class="num">15</td><td class="num">39</td><td class="num">0</td><td class="num">0</td><td></td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <p class="note">WNS is the worst setup slack against the 10&nbsp;ns period; all three builds meet timing, and the worst hold slack is positive in all of them. LUTs include LUTs used as memory and as shift registers. Sub-rows can add up to one or two more than their build because Vivado packs some LUTs across the hierarchy.</p>
+
+            <div class="prose">
+                <p>
+                    The <strong>debug hub</strong> comes once per design: 473 LUTs and 753 flip-flops
+                    in build B, with two cores on it, 448 and 741 in build C, with one. The
+                    <strong>ILA</strong> costs 737 to 772 LUTs and about 1,300 flip-flops of logic for 35
+                    or 36 bits with one comparator per probe, about fifty times the counter it
+                    watches, and its sample buffer takes the block RAM. The <strong>VIO</strong> is the
+                    cheap one: 226 LUTs, 478 flip-flops and no block RAM for 34 bits in and 18 out.
+                    <span class="ev ev-viv">Vivado result</span>
+                </p>
+                <p>
+                    Depth goes into the buffer. In these runs every 1,024 samples of 35 bits took one
+                    RAMB36, so each doubling of the depth doubles the block RAM, while the logic grows
+                    slowly: from 1,024 to 131,072 samples, 128 times deeper, the ILA goes from 771 to 1,211 LUTs.
+                    At 131,072 samples, the most the core allows, this one ILA takes 128 of the device&rsquo;s 135 RAMB36 tiles.
+                    Build B&rsquo;s ILA stores one bit more per sample than build C&rsquo;s, and needs a RAMB18 on top of its
+                    four RAMB36.
+                </p>
+            </div>
+
+            <div class="c-visual">
+                <p class="h4">Block RAM of the inserted ILA against its depth &middot; 35 bits per sample</p>
+                <div class="figwrap chart" id="bram-chart"></div>
+                <p class="swipe">&larr; swipe the figure sideways &rarr;</p>
+                <p class="cap"><b>Figure 7.</b> In RAMB36 tiles, a RAMB18 counted as half. Each bar is one run of build C&rsquo;s netlist with a different <code>C_DATA_DEPTH</code>, measured after <code>opt_design</code>, where the counts run a little higher than after routing: 765 LUTs for the 4,096-sample ILA against 737 in build C. Hover or focus a bar for the details; the same numbers are in the table below.</p>
+                <div class="tblwrap" style="margin-top:0.9rem">
+                    <table class="tbl" id="bram-tbl">
+                        <thead><tr><th>Depth</th><th class="num">ILA LUTs</th><th class="num">ILA FFs</th><th class="num">RAMB36</th><th class="num">RAMB18</th><th class="num">tiles</th><th class="num">bits stored</th></tr></thead>
+                        <tbody>
+                            <tr><td class="mono">1,024</td><td class="num">771</td><td class="num">1,262</td><td class="num">1</td><td class="num">0</td><td class="num">1</td><td class="num">35,840</td></tr>
+                            <tr><td class="mono">2,048</td><td class="num">780</td><td class="num">1,274</td><td class="num">2</td><td class="num">0</td><td class="num">2</td><td class="num">71,680</td></tr>
+                            <tr class="hl"><td class="mono">4,096</td><td class="num">765</td><td class="num">1,286</td><td class="num">4</td><td class="num">0</td><td class="num">4</td><td class="num">143,360</td></tr>
+                            <tr><td class="mono">8,192</td><td class="num">797</td><td class="num">1,300</td><td class="num">8</td><td class="num">0</td><td class="num">8</td><td class="num">286,720</td></tr>
+                            <tr><td class="mono">16,384</td><td class="num">819</td><td class="num">1,314</td><td class="num">16</td><td class="num">0</td><td class="num">16</td><td class="num">573,440</td></tr>
+                            <tr><td class="mono">32,768</td><td class="num">869</td><td class="num">1,328</td><td class="num">32</td><td class="num">0</td><td class="num">32</td><td class="num">1,146,880</td></tr>
+                            <tr><td class="mono">65,536</td><td class="num">1,017</td><td class="num">1,342</td><td class="num">64</td><td class="num">0</td><td class="num">64</td><td class="num">2,293,760</td></tr>
+                            <tr><td class="mono">131,072</td><td class="num">1,211</td><td class="num">1,364</td><td class="num">128</td><td class="num">0</td><td class="num">128</td><td class="num">4,587,520</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <p class="h4">Options at 4,096 samples &middot; the ILA alone</p>
+            <div class="tblwrap">
+                <table class="tbl">
+                    <thead><tr><th>Option</th><th>Generic</th><th class="num">LUTs</th><th class="num">FFs</th><th class="num">BRAM tiles</th></tr></thead>
+                    <tbody>
+                        <tr class="hl"><td>basic trigger, 1 comparator per probe</td><td class="mono">ALL_PROBE_SAME_MU_CNT 1</td><td class="num">765</td><td class="num">1,286</td><td class="num">4</td></tr>
+                        <tr><td>2 comparators per probe</td><td class="mono">ALL_PROBE_SAME_MU_CNT 2</td><td class="num">906</td><td class="num">1,494</td><td class="num">4</td></tr>
+                        <tr><td>4 comparators per probe</td><td class="mono">ALL_PROBE_SAME_MU_CNT 4</td><td class="num">1,193</td><td class="num">1,910</td><td class="num">4</td></tr>
+                        <tr><td>capture control, with 2 comparators</td><td class="mono">C_EN_STRG_QUAL true</td><td class="num">962</td><td class="num">1,563</td><td class="num">4</td></tr>
+                        <tr><td>advanced trigger</td><td class="mono">C_ADV_TRIGGER true</td><td class="num">2,544</td><td class="num">3,315</td><td class="num">4</td></tr>
+                        <tr><td>2 input pipe stages</td><td class="mono">C_INPUT_PIPE_STAGES 2</td><td class="num">765</td><td class="num">1,356</td><td class="num">4</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="prose">
+                <p>
+                    Each extra comparator per probe adds about
+                    140 LUTs and 210 flip-flops for these 35 bits. Capture control needs at
+                    least two per probe; UG908 gives the range 2 to 16, and Vivado refused my first try
+                    with one: <code>Value '1' is out of the range (2,16)</code>. On top of two comparators it
+                    costs 56 LUTs and 69 flip-flops. The advanced trigger is the expensive
+                    one: with one comparator per probe it takes the ILA from 765 to 2,544 LUTs and
+                    from 1,286 to 3,315 flip-flops.
+                    Two input pipe stages add 70 flip-flops, two per probe bit, and no LUTs.
+                    Block RAM stays at four RAMB36 in every one of these variants. <span class="ev ev-viv">Vivado result</span>
+                </p>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="pitfalls">
+        <div class="container wide">
+            <p class="kicker">09 &middot; Pitfalls</p>
+            <h2>When it does not work</h2>
+            <p class="lead">
+                Most trouble with debug cores is trouble with clocks. The two messages below are
+                the ones you will meet first; the texts and resolutions are AMD&rsquo;s.
+            </p>
+            <div class="pits">
+                <div class="pit">
+                    <h3>The debug hub was not detected</h3>
+<pre>WARNING: [Labtools 27-3123] The debug hub core was not detected at User Scan Chain 1 or 3.</pre>
+                    <p><b>Cause.</b> The clock of the debug hub is not running, or the hub sits on user scan chain 2 or 4 <span class="ev ev-doc">from the docs</span>.</p>
+                    <p><b>Fix.</b> Drive the hub from a free-running clock that is active when you connect; <code>connect_debug_port dbg_hub/clk [get_nets &lt;net&gt;]</code> after synthesis chooses it. <code>get_property C_USER_SCAN_CHAIN [get_debug_cores dbg_hub]</code> tells you the chain; for 2 or 4, start <code>hw_server</code> with <code>-e "set xsdb-user-bscan &lt;chain&gt;"</code>.</p>
+                </div>
+                <div class="pit">
+                    <h3>An unrecognizable debug core</h3>
+<pre>CRITICAL WARNING: [Labtools 27-1433] ... unrecognizable debug core (slave type = 17) at user chain = 1, index = 0.</pre>
+                    <p><b>Cause.</b> The hub answers, but the clock of a core is missing or unstable <span class="ev ev-doc">from the docs</span>.</p>
+                    <p><b>Fix.</b> The clock of every core must be clean and free-running, meet its timing constraints and be faster than the JTAG clock. If it comes from an MMCM or a PLL, watch <code>LOCKED</code>: a clock that loses lock during a measurement can make the debug logic behave unpredictably.</p>
+                </div>
+                <div class="pit">
+                    <h3>The cable is too fast for the hub</h3>
+                    <p><b>Rule.</b> On 7-series, UltraScale and UltraScale+ devices the JTAG clock must be at least 2.5 times slower than the debug hub clock, and AMD suggests a hub clock of about 100&nbsp;MHz or less <span class="ev ev-doc">from the docs</span>.</p>
+                    <p><b>Fix.</b> Slow the cable before you open the target, for example <code>set_property PARAM.FREQUENCY 15000000 [current_hw_target]</code>. If the hub runs on a fast clock and limits timing, set <code>C_CLK_INPUT_FREQ_HZ</code> to that clock&rsquo;s real frequency and turn on <code>C_ENABLE_CLK_DIVIDER</code>.</p>
+                </div>
+                <div class="pit">
+                    <h3>My signal is not in the list</h3>
+                    <p><b>Cause.</b> Synthesis removed or renamed it. In build A, which shows only <code>count[27:26]</code> on its LEDs, synthesis removed <code>cnt[31:28]</code>: nothing reads them, so the counter kept 28 of its 32 count registers, 35 flip-flops in all. The same source with <code>mark_debug</code> on <code>count_s</code>, build C, kept all 32, 39 flip-flops <span class="ev ev-viv">Vivado result</span>.</p>
+                    <p><b>Fix.</b> Mark the signals before synthesis, or connect them to an ILA in HDL. Search for them in the synthesized netlist, not in the source: names can change, like the <code>count_s_1</code> of build B.</p>
+                </div>
+                <div class="pit">
+                    <h3>Timing got worse</h3>
+                    <p><b>Seen here.</b> With the ILA and the VIO of build B, the worst setup slack at 100&nbsp;MHz fell from 6.82&nbsp;ns to 4.78&nbsp;ns <span class="ev ev-viv">Vivado result</span>. Still met, but the cores are logic with routes like any other.</p>
+                    <p><b>Fix.</b> Close timing before adding debug cores, choose probe widths and depths with care, add input pipe stages when the paths into the ILA fail <span class="ev ev-doc">from the docs</span>.</p>
+                </div>
+                <div class="pit">
+                    <h3>The waveform makes no sense</h3>
+                    <p><b>Cause.</b> A probe from another clock domain, sampled on the ILA&rsquo;s clock, or an ILA clock that is not synchronous to the probed logic, which AMD warns causes timing issues and communication failures <span class="ev ev-doc">from the docs</span>.</p>
+                    <p><b>Fix.</b> One ILA per clock domain; Set Up Debug does that on its own.</p>
+                </div>
+                <div class="pit">
+                    <h3>The VIO looks frozen, or jumps</h3>
+                    <p><b>Cause.</b> It shows one reading per refresh. A pulse, or a state that lasts microseconds, falls between two readings, and a fast counter moves millions of counts from one reading to the next.</p>
+                    <p><b>Fix.</b> Read the activity arrows, or use an ILA for anything faster than your eyes.</p>
+                </div>
+                <div class="pit">
+                    <h3>The core appears, the names do not</h3>
+                    <p><b>Cause.</b> No probes file, or one from another run. In project mode Vivado associates a probes file named <code>debug_nets.ltx</code> next to the bitstream by itself; otherwise set <code>PROBES.FILE</code> <span class="ev ev-doc">from the docs</span>.</p>
+                    <p><b>Fix.</b> Always program the <code>.bit</code> and the <code>.ltx</code> of the same run, then <code>refresh_hw_device</code>.</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section art-sec" id="sources">
+        <div class="container wide">
+            <p class="kicker">10 &middot; Sources</p>
+            <h2>Sources and method</h2>
+            <ul class="src">
+                <li><a href="https://docs.amd.com/v/u/en-US/pg172-ila" target="_blank" rel="noopener">PG172, Integrated Logic Analyzer v6.2, LogiCORE IP Product Guide</a> (AMD, 5 October 2016): probes, depth, comparators, capture control, clocking.</li>
+                <li><a href="https://docs.amd.com/v/u/en-US/pg159-vio" target="_blank" rel="noopener">PG159, Virtual Input/Output v3.0, LogiCORE IP Product Guide</a> (AMD, 4 April 2018): probes, activity detectors, initial values, clock limit.</li>
+                <li><a href="https://docs.amd.com/r/2023.2-English/ug908-vivado-programming-debugging" target="_blank" rel="noopener">UG908, Vivado Design Suite User Guide: Programming and Debugging</a> (AMD, version 2023.2): the debug hub, the two flows, the Hardware Manager, triggers, the trigger state machine language, the VIO dashboard, clocking and the error messages.</li>
+            </ul>
+            <div class="prose" style="margin-top:1.1rem">
+                <p>
+                    Numbers marked <span class="ev ev-viv">Vivado result</span> come from batch runs of
+                    Vivado 2023.2 in non-project mode for an <code>xc7a100tfgg484-2</code> with a single
+                    100&nbsp;MHz clock constraint: synthesis, <code>opt_design</code>, placement and
+                    routing, then <code>report_utilization</code> and the worst setup and hold slack. The
+                    builds have no pin constraints and no bitstream was written; the depth and option
+                    sweep stops after <code>opt_design</code>. Nothing on this page was captured on a
+                    board, and the waveform in Figure 6 is drawn from the RTL. The Hardware Manager
+                    commands on this page were checked against <code>help -syntax</code> in the same
+                    Vivado, not run against a device. Text marked
+                    <span class="ev ev-doc">from the docs</span> follows the three guides above. The
+                    <span class="ev ev-sim">browser model</span> widgets are written for this page: they
+                    follow the documented behaviour, but they are not Vivado.
+                </p>
+            </div>
+            <details class="c-visual" style="margin-top:0.4rem">
+                <summary class="h4" style="margin:0;cursor:pointer">demo_core.vhd &middot; the counter in every build</summary>
+<pre class="code" data-lang="vhdl" style="margin-top:0.8rem">-- demo_core: a 32-bit counter with a small FSM, used to measure what the
+-- ILA, the VIO and the debug hub cost on an XC7A100T.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity demo_core is
+  port (
+    clk       : in  std_logic;
+    rst       : in  std_logic;                      -- synchronous, active high
+    en        : in  std_logic;
+    threshold : in  std_logic_vector(15 downto 0);
+    count     : out std_logic_vector(31 downto 0);
+    state     : out std_logic_vector(1 downto 0);
+    hit       : out std_logic
+  );
+end entity;
+
+architecture rtl of demo_core is
+  type state_t is (IDLE, RUN, HOLD);
+  signal st   : state_t := IDLE;
+  signal cnt  : unsigned(31 downto 0) := (others =&gt; '0');
+  signal hcnt : unsigned(3 downto 0) := (others =&gt; '0');
+  signal h    : std_logic := '0';
+begin
+  process (clk)
+  begin
+    if rising_edge(clk) then
+      h &lt;= '0';
+      if rst = '1' then
+        st   &lt;= IDLE;
+        cnt  &lt;= (others =&gt; '0');
+        hcnt &lt;= (others =&gt; '0');
+      else
+        case st is
+          when IDLE =&gt;
+            if en = '1' then
+              st &lt;= RUN;
+            end if;
+          when RUN =&gt;
+            cnt &lt;= cnt + 1;
+            if std_logic_vector(cnt(15 downto 0)) = threshold then
+              h    &lt;= '1';
+              hcnt &lt;= (others =&gt; '1');
+              st   &lt;= HOLD;
+            elsif en = '0' then
+              st &lt;= IDLE;
+            end if;
+          when HOLD =&gt;
+            hcnt &lt;= hcnt - 1;
+            if hcnt = 0 then
+              st &lt;= RUN;
+            end if;
+        end case;
+      end if;
+    end if;
+  end process;
+
+  count &lt;= std_logic_vector(cnt);
+  hit   &lt;= h;
+  with st select state &lt;=
+    "00" when IDLE,
+    "01" when RUN,
+    "10" when HOLD;
+end architecture;</pre>
+            </details>
+        </div>
+    </section>
+
+</main>
+
+<footer class="site-footer">
+    <div class="container footer-inner">
+        <p class="footer-note">&copy; 2026 Berk Muammer Kuzu &middot; plain HTML, CSS and JS</p>
+        <div class="social-links">
+            <a href="https://github.com/BerkmKuzu1" target="_blank" rel="noopener" aria-label="GitHub">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.37.5 0 5.87 0 12.5c0 5.3 3.44 9.8 8.21 11.39.6.11.82-.26.82-.58 0-.29-.01-1.05-.02-2.06-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.21.08 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.81 1.1.81 2.22 0 1.6-.01 2.9-.01 3.29 0 .32.22.7.83.58A12 12 0 0 0 24 12.5C24 5.87 18.63.5 12 .5z"/></svg>
+            </a>
+            <a href="https://www.linkedin.com/in/berk-muammer-kuzu/" target="_blank" rel="noopener" aria-label="LinkedIn">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4.98 3.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM3 9h4v12H3zM9 9h3.8v1.64h.05c.53-.95 1.83-1.95 3.76-1.95 4.02 0 4.76 2.5 4.76 5.76V21h-4v-5.6c0-1.34-.02-3.06-1.9-3.06-1.9 0-2.19 1.46-2.19 2.96V21H9z"/></svg>
+            </a>
+        </div>
+    </div>
+</footer>
+
+<script src="script.js"></script>
+<script>
+const SWEEP = [{"depth":1024,"lut":771,"ff":1262,"b36":1,"b18":0},{"depth":2048,"lut":780,"ff":1274,"b36":2,"b18":0},{"depth":4096,"lut":765,"ff":1286,"b36":4,"b18":0},{"depth":8192,"lut":797,"ff":1300,"b36":8,"b18":0},{"depth":16384,"lut":819,"ff":1314,"b36":16,"b18":0},{"depth":32768,"lut":869,"ff":1328,"b36":32,"b18":0},{"depth":65536,"lut":1017,"ff":1342,"b36":64,"b18":0},{"depth":131072,"lut":1211,"ff":1364,"b36":128,"b18":0}];
+(function () {
+'use strict';
+
+/* ======================================================================
+   Small DOM and SVG helpers
+   ====================================================================== */
+const SVGNS = 'http://www.w3.org/2000/svg';
+const REDUCED = (() => { try { return matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; } })();
+
+function add(e, ...kids) {
+    for (const k of kids.flat(Infinity)) {
+        if (k === null || k === undefined || k === false) continue;
+        e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    }
+    return e;
+}
+function set(e, a) {
+    if (!a) return e;
+    for (const [k, v] of Object.entries(a)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+        else if (k === 'style') e.style.cssText = v;
+        else e.setAttribute(k, v === true ? '' : v);
+    }
+    return e;
+}
+const h = (t, a, ...k) => add(set(document.createElement(t), a), k);
+const s = (t, a, ...k) => add(set(document.createElementNS(SVGNS, t), a), k);
+const put = (e, ...k) => { e.replaceChildren(); return add(e, k); };
+const $ = id => document.getElementById(id);
+const fmt = n => Math.round(n).toLocaleString('en-US');
+const hex = (v, w) => (v >>> 0).toString(16).toUpperCase().padStart(w, '0');
+
+/* **bold** and `code` */
+const RX = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+function rich(t) {
+    return String(t).split(RX).filter(Boolean).map(p => {
+        if (p.length > 4 && p.startsWith('**') && p.endsWith('**')) return h('strong', null, rich(p.slice(2, -2)));
+        if (p.length > 2 && p.startsWith('`') && p.endsWith('`')) return h('code', null, p.slice(1, -1));
+        return p;
+    });
+}
+const EV = { doc: ['ev-doc', 'from the docs'], viv: ['ev-viv', 'Vivado result'], sim: ['ev-sim', 'browser model'] };
+const ev = k => h('span', { class: 'ev ' + EV[k][0] }, EV[k][1]);
+
+function seg(label, opts, cur, on) {
+    const g = h('div', { class: 'seg', role: 'group', 'aria-label': label });
+    const bs = [];
+    for (const [v, l] of opts) {
+        const b = h('button', { type: 'button', 'aria-pressed': String(v === cur) }, l);
+        b.addEventListener('click', () => { bs.forEach(x => x.setAttribute('aria-pressed', String(x === b))); on(v); });
+        bs.push(b);
+    }
+    const wrap = h('div', { style: 'display:inline-flex;align-items:center;gap:.35rem;flex-wrap:wrap' },
+        label ? h('span', { class: 'seg-l' }, label) : null, add(g, bs));
+    wrap.pick = v => bs.forEach((x, i) => x.setAttribute('aria-pressed', String(opts[i][0] === v)));
+    return wrap;
+}
+const kv = (l, v, cls) => h('div', { class: 'kv' + (cls ? ' ' + cls : '') }, h('span', null, l), h('strong', null, v));
+const btn = (label, on, cls) => h('button', { type: 'button', class: 'cbtn' + (cls ? ' ' + cls : ''), onclick: on }, label);
+
+function svg(w, hh, label) { return s('svg', { class: 'fig', viewBox: `0 0 ${w} ${hh}`, role: 'img', 'aria-label': label }); }
+function T(g, x, y, t, cls, anchor) { const e = s('text', { x, y, class: cls || 'sv-t', 'text-anchor': anchor || 'start' }, t); g.append(e); return e; }
+function R(g, x, y, w, hh, cls, rx) { const e = s('rect', { x, y, width: w, height: hh, rx: rx == null ? 7 : rx, class: cls || 'sv-box' }); g.append(e); return e; }
+function P(g, d, cls) { const e = s('path', { d, class: cls || 'sv-line' }); g.append(e); return e; }
+function head(g, x2, y2, a, cls) {
+    const l = 7, w = 3.6, f = v => v.toFixed(1);
+    const p1 = `${f(x2 - l * Math.cos(a) + w * Math.sin(a))},${f(y2 - l * Math.sin(a) - w * Math.cos(a))}`;
+    const p2 = `${f(x2 - l * Math.cos(a) - w * Math.sin(a))},${f(y2 - l * Math.sin(a) + w * Math.cos(a))}`;
+    g.append(s('polygon', { class: 'sv-head ' + (cls || ''), points: `${f(x2)},${f(y2)} ${p1} ${p2}` }));
+}
+/* a polyline with an arrowhead at the end (and at the start if both) */
+function A(g, pts, cls, both) {
+    const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ' ' + p[1]).join('');
+    P(g, d, 'sv-line ' + (cls || ''));
+    const [x1, y1] = pts[pts.length - 2], [x2, y2] = pts[pts.length - 1];
+    head(g, x2, y2, Math.atan2(y2 - y1, x2 - x1), cls);
+    if (both) { const [a1, b1] = pts[1], [a2, b2] = pts[0]; head(g, a2, b2, Math.atan2(b2 - b1, a2 - a1), cls); }
+}
+/* a box with a title and a subtitle */
+function box(g, x, y, w, hh, t, st, cls) {
+    R(g, x, y, w, hh, 'sv-box' + (cls ? ' ' + cls : ''));
+    const mid = y + hh / 2;
+    T(g, x + w / 2, st ? mid - 3 : mid + 4, t, 'sv-h', 'middle');
+    if (st) T(g, x + w / 2, mid + 12, st, 'sv-s', 'middle');
+}
+
+/* ======================================================================
+   Code blocks: a small highlighter for VHDL, Tcl, JSON and the trigger
+   state machine language. Without JavaScript the code shows plain.
+   ====================================================================== */
+const esc = t => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const VHDL_K = new Set('library use all entity is port in out inout end architecture of begin signal type process if then elsif else case when others attribute component map with select downto to and or not constant generic'.split(' '));
+const VHDL_T = new Set('std_logic std_logic_vector unsigned signed integer boolean natural string rising_edge'.split(' '));
+const TSM_K = new Set('state if then elseif else endif goto trigger increment_counter reset_counter set_flag clear_flag'.split(' '));
+function cmdStart(code, i) {
+    for (let j = i - 1; j >= 0; j--) {
+        const c = code[j];
+        if (c === ' ' || c === '\t') continue;
+        return c === '\n' || c === ';' || c === '{';
+    }
+    return true;
+}
+const RULES = {
+    vhdl: [
+        [/--[^\n]*/y, 'hc'],
+        [/"[^"\n]*"/y, 'hs'],
+        [/'[01XZUWLH-]'/y, 'hs'],
+        [/\b\d+\b/y, 'hn'],
+        [/[A-Za-z_][A-Za-z0-9_]*/y, w => VHDL_K.has(w.toLowerCase()) ? 'hk' : VHDL_T.has(w.toLowerCase()) ? 'ht' : null]
+    ],
+    tcl: [
+        [/#[^\n]*/y, (w, code, i) => (cmdStart(code, i) ? 'hc' : false)],
+        [/"(?:[^"\\\n]|\\.)*"/y, 'hs'],
+        [/\{[\w.\/*\[\]:-]+\}/y, 'hs'],
+        [/-[a-z_]+/y, (w, code, i) => (/\s/.test(code[i - 1] || ' ') ? 'ht' : false)],
+        [/\$[A-Za-z_]\w*/y, 'hn'],
+        [/\beq\d+'[bhuo][0-9A-Fa-fXRFBN_]+/y, 'hn'],
+        [/\b\d+\b/y, 'hn'],
+        [/[A-Za-z_][\w.:]*/y, (w, code, i) => (cmdStart(code, i) || code[i - 1] === '[' ? 'hk' : null)]
+    ],
+    json: [
+        [/"(?:[^"\\\n]|\\.)*"(?=\s*:)/y, 'ht'],
+        [/"(?:[^"\\\n]|\\.)*"/y, 'hs'],
+        [/\b(?:true|false|null)\b/y, 'hk'],
+        [/-?\b\d+\b/y, 'hn']
+    ],
+    tsm: [
+        [/#[^\n]*/y, 'hc'],
+        [/\$(?:counter|flag)[0-3]/y, 'hn'],
+        [/\d+'[bhu][0-9A-Fa-fXRFBN_]+/y, 'hn'],
+        [/[A-Za-z_]\w*/y, w => (TSM_K.has(w.toLowerCase()) ? 'hk' : null)]
+    ]
+};
+function hl(code, lang) {
+    const rules = RULES[lang];
+    if (!rules) return esc(code);
+    let out = '', i = 0;
+    outer: while (i < code.length) {
+        for (const [re, cls] of rules) {
+            re.lastIndex = i;
+            const m = re.exec(code);
+            if (!m || !m[0].length) continue;
+            const c = typeof cls === 'function' ? cls(m[0], code, i) : cls;
+            if (c === false) continue;
+            out += c ? `<span class="${c}">${esc(m[0])}</span>` : esc(m[0]);
+            i += m[0].length;
+            continue outer;
+        }
+        out += esc(code[i]);
+        i++;
+    }
+    return out;
+}
+document.querySelectorAll('pre.code[data-lang]').forEach(pre => { pre.innerHTML = hl(pre.textContent, pre.dataset.lang); });
+
+/* ======================================================================
+   The counter, as a model. Both interactive widgets use it.
+   st: 0 IDLE, 1 RUN, 2 HOLD; the state output is 00, 01, 10.
+   ====================================================================== */
+const ST = ['IDLE', 'RUN', 'HOLD'];
+const CODE = [0, 1, 2];
+const PERIOD = 65536 + 16;           // RUN through all of count[15:0], then 16 cycles of HOLD
+
+/* one clock edge, exactly as demo_core.vhd (rst = 0) */
+function step(d, en, thr) {
+    const n = { st: d.st, cnt: d.cnt, hcnt: d.hcnt, h: 0 };
+    if (d.st === 0) {
+        if (en) n.st = 1;
+    } else if (d.st === 1) {
+        n.cnt = (d.cnt + 1) >>> 0;
+        if ((d.cnt & 0xFFFF) === thr) { n.h = 1; n.hcnt = 15; n.st = 2; }
+        else if (!en) n.st = 0;
+    } else {
+        n.hcnt = (d.hcnt - 1) & 15;
+        if (d.hcnt === 0) n.st = 1;
+    }
+    return n;
+}
+
+/* many clock edges at once, event by event; reports the state changes it makes */
+function advance(d, n, io, onTrans) {
+    const tr = (a, b) => { if (onTrans) onTrans(a, b); };
+    d.h = 0;
+    while (n > 0) {
+        if (io.rst) { if (d.st !== 0) tr(d.st, 0); d.st = 0; d.cnt = 0; d.hcnt = 0; return; }
+        if (d.st === 0) {
+            if (!io.en) return;
+            tr(0, 1); d.st = 1; n -= 1; continue;
+        }
+        if (d.st === 1) {
+            const lo = d.cnt & 0xFFFF;
+            if (!io.en) {
+                d.cnt = (d.cnt + 1) >>> 0; n -= 1;
+                if (lo === io.thr) { tr(1, 2); d.st = 2; d.hcnt = 15; d.hits++; d.h = n === 0 ? 1 : 0; }
+                else { tr(1, 0); d.st = 0; }
+                continue;
+            }
+            const run = ((io.thr - lo) & 0xFFFF) + 1;          // edges up to and including the match
+            if (n < run) { d.cnt = (d.cnt + n) >>> 0; return; }
+            d.cnt = (d.cnt + run) >>> 0; n -= run;
+            tr(1, 2); d.st = 2; d.hcnt = 15; d.hits++; d.h = n === 0 ? 1 : 0;
+            continue;
+        }
+        const k = d.hcnt;                                      // HOLD: k + 1 edges left
+        if (n < k + 1) { d.hcnt = (d.hcnt - n) & 15; return; }
+        n -= k + 1; d.hcnt = 15; tr(2, 1); d.st = 1;
+        if (io.en && n > 2 * PERIOD && (d.cnt & 0xFFFF) === ((io.thr + 1) & 0xFFFF)) {
+            const p = Math.floor(n / PERIOD) - 1;             // whole periods, both edges seen
+            d.cnt = (d.cnt + p * 65536) % 4294967296; n -= p * PERIOD; d.hits += p;
+        }
+    }
+}
+const newCore = () => ({ st: 0, cnt: 0, hcnt: 0, h: 0, hits: 0 });
+
+/* ======================================================================
+   02 The path: a clickable system figure
+   ====================================================================== */
+const SYS = {
+    hm:    { x: 14,  y: 28,  w: 182, h: 58, t: 'Hardware Manager', st: 'Vivado or Vivado Lab Edition' },
+    bit:   { x: 14,  y: 104, w: 82,  h: 42, t: '.bit', st: 'bitstream' },
+    ltx:   { x: 114, y: 104, w: 82,  h: 42, t: '.ltx', st: 'probes file' },
+    hws:   { x: 14,  y: 168, w: 182, h: 46, t: 'hw_server', st: 'localhost:3121' },
+    cab:   { x: 14,  y: 262, w: 182, h: 46, t: 'USB-JTAG cable', st: 'TCK at most hub clock / 2.5' },
+    tap:   { x: 248, y: 262, w: 88,  h: 46, t: 'JTAG TAP', st: 'the FPGA’s port' },
+    bscan: { x: 248, y: 176, w: 88,  h: 54, t: 'BSCANE2', st: 'user chain 1' },
+    hub:   { x: 248, y: 48,  w: 120, h: 96, t: 'debug hub', st: 'dbg_hub' },
+    ila:   { x: 408, y: 48,  w: 148, h: 80, t: 'ILA', st: 'u_ila · 4,096 samples' },
+    vio:   { x: 408, y: 160, w: 120, h: 70, t: 'VIO', st: 'u_vio · 2 in, 3 out' },
+    logic: { x: 596, y: 48,  w: 138, h: 182, t: 'your logic', st: 'demo_core' },
+    clk:   { x: 248, y: 330, w: 88,  h: 40, t: 'sys_clk', st: '100 MHz' }
+};
+const SYS_INFO = {
+    hm: { t: 'Hardware Manager', sub: 'open_hw_manager', ev: 'doc', p: [
+        'The part of Vivado that programs the device, finds the debug cores and gives each one a dashboard: trigger setup, status and waveforms for an ILA, probe values for a VIO. It also comes on its own, as Vivado Lab Edition.',
+        'Every button is a Tcl command, so a script can do everything the dashboards do (section 07).'] },
+    bit: { t: 'The bitstream', sub: 'PROGRAM.FILE', p: [
+        'The debug cores are inside it like any other logic. There is no separate debug configuration: adding or moving a probe means a new bitstream.'] },
+    ltx: { t: 'The probes file', sub: 'PROBES.FILE · write_debug_probes', ev: 'doc', p: [
+        'Which nets each probe port carries and where each core sits on the hub. Vivado writes it during implementation; it must come from the same run as the bitstream. A few lines of it are below the figure.'] },
+    hws: { t: 'hw_server', sub: 'connect_hw_server -url localhost:3121', ev: 'doc', p: [
+        'A small server that owns the cable. Vivado talks to it over TCP; the example session in AMD’s guide connects to `localhost:3121`.'] },
+    cab: { t: 'The JTAG cable', sub: 'PARAM.FREQUENCY', ev: 'doc', p: [
+        'The same link that loads the bitstream also carries every debug transaction.',
+        'Its clock, TCK, must be **at least 2.5 times slower than the debug hub clock**. `set_property PARAM.FREQUENCY` on the hardware target lowers it.'] },
+    tap: { t: 'The JTAG TAP', sub: 'boundary scan', p: [
+        'The test access port of the FPGA. Besides configuration and boundary scan, it has user instructions that select scan chains built in the fabric. That is the door the debug hub uses.'] },
+    bscan: { t: 'BSCANE2', sub: 'C_USER_SCAN_CHAIN = 1', ev: 'viv', p: [
+        'A primitive that hands one user scan chain of the TAP to fabric logic. The hub uses chain 1 unless told otherwise.',
+        'In build B Vivado placed it inside the hub, at `dbg_hub/inst/BSCANID.u_xsdbm_id/SWITCH_N_EXT_BSCAN.bscan_inst/SERIES7_BSCAN.bscan_inst`.'] },
+    hub: { t: 'The debug hub', sub: 'dbg_hub · inserted in opt_design', ev: 'viv', p: [
+        'Sits between the BSCAN primitive and the cores and talks to each core by its index. You cannot instantiate it: Vivado inserts it during `opt_design` when the design has debug cores, and picks its clock.',
+        'In build B it runs on `sys_clk_IBUF_BUFG`, the only clock, and costs **473 LUTs and 753 flip-flops**, once for all the cores.',
+        'AMD recommends a hub clock of about 100 MHz or less; `connect_debug_port dbg_hub/clk` picks another clock after synthesis.'] },
+    ila: { t: 'The ILA', sub: 'u_ila · ila 6.2 · slave index 0', ev: 'viv', p: [
+        'Samples the count, the state, the hit pulse and the VIO’s reset on every clock edge and keeps 4,096 samples in block RAM.',
+        'In build B: **772 LUTs, 1,336 flip-flops, 4 RAMB36 and 1 RAMB18.** Section 03 opens it up.'] },
+    vio: { t: 'The VIO', sub: 'u_vio · vio 3.0 · slave index 1', ev: 'viv', p: [
+        'Reads the state and the count, drives reset, enable and a 16-bit threshold into the counter.',
+        'In build B: **226 LUTs and 478 flip-flops**, no block RAM. Section 05 has a model of its dashboard.'] },
+    logic: { t: 'Your logic', sub: 'demo_core', ev: 'viv', p: [
+        'A 32-bit counter with a three-state machine: IDLE, RUN, HOLD. In RUN it counts; when `count[15:0]` equals the threshold it pulses `hit` and rests 16 cycles in HOLD.',
+        'On its own: **15 LUTs and 35 flip-flops**. The source is at the end of the page.'] },
+    clk: { t: 'The clock', sub: 'sys_clk · 100 MHz · one BUFG', ev: 'doc', p: [
+        'Here one clock drives the hub, both cores and the counter: the easy case.',
+        'In general each core runs on the clock of the logic it watches, and the hub and every core clock must be free-running and stable whenever Vivado talks to them.'] }
+};
+
+(function systemFigure() {
+    const host = $('sys-fig'), panel = $('sys-panel');
+    if (!host) return;
+    const g = svg(760, 400, 'The debug path: Hardware Manager, hw_server and the JTAG cable on the PC; JTAG TAP, BSCANE2, debug hub, ILA, VIO and your logic in the FPGA');
+    // the FPGA outline and the PC label
+    R(g, 232, 14, 516, 372, 'sv-box none', 12);
+    T(g, 244, 33, 'FPGA · XC7A100T', 'sv-ms');
+    T(g, 14, 18, 'PC', 'sv-ms');
+    // PC side
+    A(g, [[55, 104], [55, 86]]);
+    A(g, [[155, 104], [155, 86]]);
+    P(g, 'M105 86V168');
+    P(g, 'M105 214V262');
+    // JTAG chain
+    A(g, [[196, 285], [248, 285]], 'acc', true);
+    A(g, [[292, 262], [292, 230]], 'acc', true);
+    A(g, [[292, 176], [292, 144]], 'acc', true);
+    A(g, [[368, 80], [408, 80]], 'acc', true);
+    A(g, [[368, 126], [388, 126], [388, 195], [408, 195]], 'acc', true);
+    // the clock net
+    P(g, 'M336 350H665', 'sv-line info');
+    A(g, [[356, 350], [356, 144]], 'info');
+    A(g, [[468, 350], [468, 230]], 'info');
+    A(g, [[544, 350], [544, 128]], 'info');
+    A(g, [[665, 350], [665, 230]], 'info');
+    // probes
+    for (const y of [64, 82, 100]) A(g, [[596, y], [556, y]], 'thin');
+    g.querySelectorAll('path').forEach(p => { if (p.getAttribute('d').startsWith('M596')) p.setAttribute('class', 'sv-dash'); });
+    T(g, 576, 118, 'probes', 'sv-s', 'middle');
+    P(g, 'M596 176H528', 'sv-dash'); head(g, 528, 176, Math.PI);
+    P(g, 'M528 212H596', 'sv-dash'); head(g, 596, 212, 0);
+    T(g, 562, 170, 'state, count', 'sv-s', 'middle');
+    T(g, 562, 226, 'rst, en, thr', 'sv-s', 'middle');
+    // blocks
+    const nodes = {};
+    for (const [k, n] of Object.entries(SYS)) {
+        const cls = k === 'ila' || k === 'vio' ? 'acc' : (k === 'bit' || k === 'ltx' ? 'plain' : (k === 'clk' ? 'info' : ''));
+        const grp = s('g', { class: 'pick', tabindex: '0', role: 'button', 'aria-label': SYS_INFO[k].t });
+        box(grp, n.x, n.y, n.w, n.h, n.t, n.st, cls);
+        grp.addEventListener('click', () => pick(k));
+        grp.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(k); } });
+        g.append(grp);
+        nodes[k] = grp;
+    }
+    host.append(g);
+    function pick(k) {
+        for (const [kk, n] of Object.entries(nodes)) n.classList.toggle('on', kk === k);
+        const i = SYS_INFO[k];
+        put(panel,
+            h('p', { class: 'kicker' }, 'Click a block'),
+            h('h3', null, i.t),
+            h('p', { class: 'sub' }, i.sub),
+            i.p.map(t => h('p', null, rich(t))),
+            i.ev ? h('p', null, ev(i.ev)) : null);
+    }
+    pick('hub');
+})();
+
+/* ======================================================================
+   03 Inside the ILA, and one capture window
+   ====================================================================== */
+(function ilaFigure() {
+    const host = $('ila-fig');
+    if (!host) return;
+    const g = svg(760, 372, 'Inside the ILA: probes, input pipe, trigger and capture comparators, trigger condition, write controller and the sample buffer in block RAM; below, one capture window with the trigger position');
+    // probes
+    const pr = [['count_s[31:0]', 40], ['state_s[1:0]', 60], ['hit_s', 80], ['rst_v', 100]];
+    for (const [n, y] of pr) { T(g, 116, y + 4, n, 'sv-m', 'end'); A(g, [[122, y], [138, y]], 'thin'); }
+    box(g, 140, 24, 64, 92, 'pipe', '0–6 stages', 'none');
+    // fan-out of the probe bus
+    P(g, 'M204 70H222V180', 'sv-line acc');
+    A(g, [[222, 46], [244, 46]], 'acc'); P(g, 'M222 46V70', 'sv-line acc');
+    A(g, [[222, 104], [244, 104]], 'acc');
+    A(g, [[222, 180], [244, 180]], 'acc');
+    box(g, 246, 22, 128, 48, 'trigger comparators', '1–16 per probe');
+    box(g, 246, 82, 128, 44, 'capture comparators', 'optional', 'none');
+    box(g, 404, 14, 132, 44, 'basic trigger', 'AND · OR · NAND · NOR');
+    box(g, 404, 66, 132, 44, 'advanced trigger', '16-state machine', 'none');
+    A(g, [[374, 40], [404, 36]]);
+    A(g, [[374, 52], [404, 86]]);
+    // trig_in and trig_out
+    A(g, [[470, 4], [470, 14]], 'thin'); T(g, 476, 10, 'trig_in', 'sv-ms');
+    box(g, 572, 22, 142, 92, 'write controller', 'position · depth · windows', 'acc');
+    A(g, [[536, 36], [572, 44]]);
+    A(g, [[536, 88], [572, 72]]);
+    A(g, [[374, 112], [560, 112], [572, 104]]);
+    T(g, 466, 126, 'capture enable', 'sv-s', 'middle');
+    T(g, 554, 54, 'trigger', 'sv-s', 'middle');
+    A(g, [[714, 30], [750, 30]], 'thin'); T(g, 752, 18, 'trig_out', 'sv-ms', 'end');
+    // the sample buffer
+    R(g, 246, 150, 468, 60, 'sv-box acc', 8);
+    const n = 32, cw = (468 - 20) / n;
+    for (let i = 0; i < n; i++) R(g, 256 + i * cw, 172, cw - 2, 26, i === 13 ? 'sv-box' : 'sv-box plain', 2);
+    T(g, 256, 166, 'sample buffer in block RAM · 4,096 samples × 36 bits · circular', 'sv-h');
+    A(g, [[256 + 13.5 * cw, 210], [256 + 13.5 * cw, 199]], 'acc');
+    T(g, 256 + 13.5 * cw, 222, 'write pointer', 'sv-s', 'middle');
+    A(g, [[643, 114], [643, 150]], 'acc');
+    A(g, [[714, 180], [748, 180]], 'acc');
+    T(g, 744, 200, 'to the hub', 'sv-s', 'end');
+    T(g, 14, 140, 'every part runs', 'sv-s');
+    T(g, 14, 154, 'on the ILA clock', 'sv-s');
+
+    // one capture window
+    const y0 = 262, x0 = 110, W = 630, N = 32, Pp = 8, w = W / N;
+    T(g, 14, 240, 'One capture window · 32 samples shown, trigger position 8', 'sv-h');
+    for (let i = 0; i < N; i++) {
+        const cls = i < Pp ? 'sv-box info' : i === Pp ? 'sv-box bad' : 'sv-box acc';
+        R(g, x0 + i * w + 1, y0, w - 2, 28, cls, 3);
+    }
+    T(g, x0 - 8, y0 + 18, 'samples', 'sv-s', 'end');
+    T(g, x0 + w / 2, y0 + 44, '0', 'sv-ms', 'middle');
+    T(g, x0 + (Pp + 0.5) * w, y0 + 44, '8', 'sv-ms', 'middle');
+    T(g, x0 + (N - 0.5) * w, y0 + 44, '31', 'sv-ms', 'middle');
+    const br = (a, b, t, cls) => {
+        const xa = x0 + a * w + 2, xb = x0 + b * w - 2, y = y0 + 54;
+        P(g, `M${xa} ${y - 4}V${y}H${xb}V${y - 4}`, 'sv-line ' + cls);
+        T(g, (xa + xb) / 2, y + 14, t, 'sv-s', 'middle');
+    };
+    br(0, Pp, 'before: TRIGGER_POSITION = 8', 'info');
+    br(Pp + 1, N, 'after: depth − position − 1 = 23', 'acc');
+    T(g, x0 + (Pp + 0.5) * w, y0 - 6, 'T', 'wv-trigt', 'middle');
+    // status sequence
+    const stx = [['Idle', 70], ['Pre-Trigger', 196], ['Waiting for Trigger', 360], ['Post-Trigger', 528], ['Full', 660]];
+    stx.forEach(([t, x], i) => {
+        const ww = t.length * 6.6 + 18;
+        R(g, x - ww / 2, 344, ww, 22, 'sv-box plain', 11);
+        T(g, x, 359, t, 'sv-ms', 'middle');
+        if (i < stx.length - 1) {
+            const nx = stx[i + 1][1], nw = stx[i + 1][0].length * 6.6 + 18;
+            A(g, [[x + ww / 2 + 3, 355], [nx - nw / 2 - 3, 355]], 'thin');
+        }
+    });
+    host.append(g);
+})();
+
+/* ======================================================================
+   04 Capture control: ALWAYS against BASIC
+   ====================================================================== */
+(function captureFigure() {
+    const host = $('cap-fig');
+    if (!host) return;
+    const g = svg(760, 236, 'Capture control: with ALWAYS the buffer holds eight consecutive clocks; with BASIC and valid == 1 it holds only the eight clocks that carry data');
+    const x0 = 120, N = 20, w = (740 - x0) / N;
+    const valid = new Set([2, 5, 6, 9, 13, 14, 17, 19]);
+    const dat = {}; let k = 0;
+    for (let i = 0; i < N; i++) if (valid.has(i)) dat[i] = 'D' + (k++);
+    for (let i = 0; i <= N; i += 2) T(g, x0 + i * w, 16, String(i), 'wv-ax', 'middle');
+    T(g, x0 - 10, 16, 'clock', 'wv-ax', 'end');
+    T(g, x0 - 10, 40, 'valid', 'wv-name', 'end');
+    T(g, x0 - 10, 72, 'data', 'wv-name', 'end');
+    let d = '', cur = 0, yl = 46, yh = 30;
+    d = `M${x0} ${yl}`;
+    for (let i = 0; i < N; i++) {
+        const v = valid.has(i) ? 1 : 0;
+        if (v !== cur) { d += `H${x0 + i * w}V${v ? yh : yl}`; cur = v; }
+    }
+    d += `H${x0 + N * w}`;
+    P(g, d, 'wv-bit');
+    for (let i = 0; i < N; i++) {
+        const xa = x0 + i * w, xb = xa + w;
+        const on = valid.has(i);
+        P(g, `M${xa} 70L${xa + 3} 60H${xb - 3}L${xb} 70L${xb - 3} 80H${xa + 3}Z`, on ? 'wv-bus' : 'wv-bus st');
+        T(g, xa + w / 2, 73.5, on ? dat[i] : '–', on ? 'wv-t' : 'wv-t wv-sm', 'middle');
+    }
+    const row = (y, label, sub, cells, span, cls) => {
+        T(g, x0 - 10, y + 15, label, 'sv-h', 'end');
+        T(g, x0 - 10, y + 29, sub, 'sv-s', 'end');
+        const cw = 44;
+        cells.forEach((c, i) => {
+            R(g, x0 + i * (cw + 4), y, cw, 26, c.on ? 'sv-box acc' : 'sv-box plain', 4);
+            T(g, x0 + i * (cw + 4) + cw / 2, y + 17, c.t, 'sv-m', 'middle');
+        });
+        const xa = x0 + span[0] * w, xb = x0 + (span[1] + 1) * w;
+        P(g, `M${xa} 92V100M${xa} 96H${xb}M${xb} 92V100`, 'sv-line ' + cls);
+        return [xa, xb];
+    };
+    const always = [], basic = [];
+    for (let i = 0; i < 8; i++) always.push({ t: valid.has(i) ? dat[i] : 'c' + i, on: valid.has(i) });
+    for (let i = 0; i < 8; i++) basic.push({ t: 'D' + i, on: true });
+    // spans drawn on the timeline, rows below
+    P(g, `M${x0} 96H${x0 + 8 * w}`, 'sv-line info');
+    T(g, x0 + 4 * w, 112, 'ALWAYS: clocks 0–7', 'sv-s', 'middle');
+    P(g, `M${x0 + 2 * w} 124H${x0 + 20 * w}`, 'sv-line acc');
+    T(g, x0 + 11 * w, 140, 'BASIC: clocks 2–19, only where valid = 1', 'sv-s', 'middle');
+    row(158, 'ALWAYS', 'every clock', always, [0, 7], 'info');
+    row(198, 'BASIC', 'valid == 1', basic, [2, 19], 'acc');
+    T(g, x0 + 8 * 48 + 8, 175, 'three of eight samples carry data', 'sv-s');
+    T(g, x0 + 8 * 48 + 8, 215, 'eight of eight', 'sv-s');
+    // remove the helper brackets drawn by row() on the timeline: they duplicate the spans above
+    g.querySelectorAll('path').forEach(p => { const dd = p.getAttribute('d'); if (/V100M/.test(dd)) p.remove(); });
+    host.append(g);
+})();
+
+/* ======================================================================
+   05 VIO timing: snapshots, activity, a write
+   ====================================================================== */
+(function vioFigure() {
+    const host = $('vio-fig');
+    if (!host) return;
+    const g = svg(760, 250, 'VIO timing: an input with short pulses, readings every refresh period, the value and the activity each reading returns, and an output that changes on a write');
+    const reads = [170, 350, 530, 710];
+    const pulses = [222, 256, 300, 418];
+    T(g, 150, 46, 'an input', 'wv-name', 'end');
+    T(g, 150, 30, 'probe_in', 'sv-ms', 'end');
+    let d = 'M160 54';
+    for (const x of pulses) d += `H${x}V36H${x + 4}V54`;
+    d += 'H748';
+    P(g, d, 'wv-bit');
+    // broken time axis
+    for (const x of [260, 440, 620]) { P(g, `M${x - 4} 66l6 -6M${x + 2} 66l6 -6`, 'sv-line thin'); }
+    T(g, 260, 80, '≈ 500 ms', 'sv-ms', 'middle');
+    T(g, 440, 80, '≈ 500 ms', 'sv-ms', 'middle');
+    T(g, 620, 80, '≈ 500 ms', 'sv-ms', 'middle');
+    // readings
+    T(g, 150, 104, 'reading', 'wv-name', 'end');
+    T(g, 150, 136, 'value', 'wv-name', 'end');
+    T(g, 150, 166, 'activity', 'wv-name', 'end');
+    T(g, 150, 180, 'since last reading', 'sv-ms', 'end');
+    const actv = ['–', '↕', '↕', '–'];
+    reads.forEach((x, i) => {
+        P(g, `M${x} 28V92`, 'sv-line info');
+        R(g, x - 15, 92, 30, 18, 'sv-box info', 9);
+        T(g, x, 105, 'R' + (i + 1), 'sv-ms', 'middle');
+        R(g, x - 15, 122, 30, 20, 'sv-box plain', 5);
+        T(g, x, 136, '0', 'sv-m', 'middle');
+        R(g, x - 15, 152, 30, 20, actv[i] === '–' ? 'sv-box plain' : 'sv-box acc', 5);
+        T(g, x, 166, actv[i], actv[i] === '–' ? 'sv-m' : 'wv-t', 'middle');
+    });
+    // the output
+    T(g, 150, 214, 'an output', 'wv-name', 'end');
+    T(g, 150, 228, 'probe_out', 'sv-ms', 'end');
+    P(g, 'M160 226H602V208H748', 'wv-bit');
+    A(g, [[600, 192], [600, 204]], 'acc');
+    T(g, 600, 188, 'the PC writes: commit_hw_vio', 'sv-s', 'middle');
+    host.append(g);
+})();
+
+/* ======================================================================
+   07 The debug flow
+   ====================================================================== */
+(function flowFigure() {
+    const host = $('flow-fig');
+    if (!host) return;
+    const g = svg(760, 216, 'The debug flow: HDL with probes, synthesis, optional insertion, implementation, bitstream and probes file; then program, arm and set, upload and view');
+    const top = [
+        ['HDL + probes', 'instances or mark_debug', ''],
+        ['synth_design', '', ''],
+        ['insert ILA', 'Set Up Debug', 'none'],
+        ['opt · place · route', 'hub inserted', ''],
+        ['.bit + .ltx', 'write_bitstream', 'acc']
+    ];
+    const bw = 128, gap = 18, x0 = 14;
+    top.forEach(([t, st, cls], i) => {
+        const x = x0 + i * (bw + gap);
+        box(g, x, 30, bw, 50, t, st, cls);
+        if (i) A(g, [[x - gap, 55], [x, 55]]);
+    });
+    T(g, 14, 18, 'build: minutes to hours', 'sv-ms');
+    const bot = [
+        ['program device', 'Hardware Manager', 'acc'],
+        ['arm · set outputs', 'run_hw_ila · commit_hw_vio', 'acc'],
+        ['upload · view', 'waveform, CSV, VCD', 'acc']
+    ];
+    const bw2 = 156, bx = [242, 416, 590];
+    T(g, bx[0] + bw2 / 2 + 12, 128, 'run time: seconds, the design keeps running', 'sv-ms');
+    bot.forEach(([t, st, cls], i) => {
+        box(g, bx[i], 140, bw2, 50, t, st, cls);
+        if (i) A(g, [[bx[i] - gap, 165], [bx[i], 165]]);
+    });
+    A(g, [[x0 + 4 * (bw + gap) + bw / 2, 80], [x0 + 4 * (bw + gap) + bw / 2, 104], [bx[0] + bw2 / 2, 104], [bx[0] + bw2 / 2, 140]]);
+    // loop: change the trigger, run again
+    A(g, [[bx[2] + bw2 / 2, 190], [bx[2] + bw2 / 2, 206], [bx[1] + bw2 / 2, 206], [bx[1] + bw2 / 2, 190]], 'acc');
+    T(g, (bx[1] + bx[2] + bw2) / 2, 202, 'new trigger', 'sv-s', 'middle');
+    // back to the start: new probes
+    P(g, `M${bx[0]} 165H120V80`, 'sv-dash'); head(g, 120, 80, -Math.PI / 2);
+    T(g, 128, 124, 'new probes: build again', 'sv-s');
+    host.append(g);
+})();
+
+/* ======================================================================
+   03 The ILA model: comparators, condition, position, run
+   The counter runs with en = 1, rst = 0 and threshold 0x00FF. Arming
+   follows UG908: Pre-Trigger fills the samples before the trigger, only
+   then does the core look for it; Post-Trigger fills the rest.
+   ====================================================================== */
+const THR = 0x00FF;
+const OPS = ['==', '!=', '<', '<=', '>', '>='];
+const PROBES = [
+    { id: 'count_s', name: 'count_s[31:0]', w: 32, radix: 'H', get: x => x.cnt },
+    { id: 'state_s', name: 'state_s[1:0]', w: 2, radix: 'B', get: x => CODE[x.st] },
+    { id: 'hit_s', name: 'hit_s', w: 1, radix: 'B', get: x => x.h },
+    { id: 'rst_v', name: 'rst_v', w: 1, radix: 'B', get: () => 0 }
+];
+const PRESETS = {
+    hit:  { label: 'the hit', rows: { hit_s: ['==', 'R'] }, cond: 'AND' },
+    hold: { label: 'HOLD ends', rows: { state_s: ['==', 'FR'] }, cond: 'AND' },
+    byte: { label: 'count ends in 00', rows: { count_s: ['==', 'XXXXXX00'] }, cond: 'AND' },
+    both: { label: 'hit or count ends in 80', rows: { hit_s: ['==', 'R'], count_s: ['==', 'XXXXXX80'] }, cond: 'OR' }
+};
+
+/* a comparator value as a function of (value now, value one sample before) */
+function parseCmp(p, op, txt) {
+    let t = txt.trim().toUpperCase().replace(/_/g, '');
+    if (p.radix === 'H') {
+        if (t.startsWith('0X')) t = t.slice(2);
+        if (!/^[0-9A-FX]{1,8}$/.test(t)) return { err: 'hex digits 0–F, or X' };
+        t = t.padStart(8, '0');
+        if (t.includes('X') && op !== '==' && op !== '!=') return { err: 'X only with == or !=' };
+        let mask = 0, val = 0;
+        for (const c of t) { mask = mask * 16 + (c === 'X' ? 0 : 15); val = val * 16 + (c === 'X' ? 0 : parseInt(c, 16)); }
+        if (op === '==' || op === '!=') {
+            const f = v => ((v & mask) >>> 0) === (val >>> 0);
+            return { f: op === '==' ? f : v => !f(v) };
+        }
+        const num = { '<': v => v < val, '<=': v => v <= val, '>': v => v > val, '>=': v => v >= val }[op];
+        return { f: v => num(v >>> 0) };
+    }
+    if (!new RegExp(`^[01XRFBN]{1,${p.w}}$`).test(t)) return { err: `${p.w === 1 ? 'one of' : 'up to ' + p.w + ' of'} 0 1 X R F B N` };
+    t = t.padStart(p.w, '0');
+    if (/[XRFBN]/.test(t) && op !== '==' && op !== '!=') return { err: 'letters only with == or !=' };
+    if (op === '==' || op === '!=') {
+        const f = (v, pv) => {
+            for (let i = 0; i < p.w; i++) {
+                const c = t[p.w - 1 - i], b = (v >> i) & 1, pb = (pv >> i) & 1;
+                const ok = c === 'X' || (c === '0' && !b) || (c === '1' && b) || (c === 'R' && !pb && b) ||
+                           (c === 'F' && pb && !b) || (c === 'B' && pb !== b) || (c === 'N' && pb === b);
+                if (!ok) return false;
+            }
+            return true;
+        };
+        return { f: op === '==' ? f : (v, pv) => !f(v, pv) };
+    }
+    const val = parseInt(t, 2);
+    return { f: { '<': v => v < val, '<=': v => v <= val, '>': v => v > val, '>=': v => v >= val }[op] };
+}
+
+(function ilaModel() {
+    const host = $('ilam');
+    if (!host) return;
+    const rows = {};
+    let cond = 'AND', depth = 32, pos = 8, timer = null, busy = false;
+    const core = newCore();
+    advance(core, 20000 + Math.floor(Math.random() * 60000), { rst: 0, en: 1, thr: THR });
+
+    // trigger setup table
+    const tb = h('tbody');
+    for (const p of PROBES) {
+        const on = h('input', { type: 'checkbox', 'aria-label': 'use ' + p.name });
+        const op = h('select', { 'aria-label': 'operator for ' + p.name }, OPS.map(o => h('option', { value: o }, o)));
+        const val = h('input', { class: 'inp', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'value for ' + p.name });
+        const rad = h('span', { class: 'tick' }, p.radix === 'H' ? '[H]' : '[B]');
+        const tr = h('tr', null, h('td', null, on), h('td', { class: 'pn' }, p.name), h('td', null, op), h('td', null, rad, ' ', val));
+        rows[p.id] = { p, on, op, val, tr };
+        const upd = () => { validate(); };
+        on.addEventListener('change', upd); op.addEventListener('change', upd); val.addEventListener('input', upd);
+        tb.append(tr);
+    }
+    const table = h('table', { class: 'trig' }, h('thead', null, h('tr', null, h('th', null, 'use'), h('th', null, 'probe'), h('th', null, 'operator'), h('th', null, 'value'))), tb);
+    const presetSeg = seg('preset', Object.entries(PRESETS).map(([k, v]) => [k, v.label]), 'hit', k => applyPreset(k));
+    const condSeg = seg('condition', ['AND', 'OR', 'NAND', 'NOR'].map(c => [c, c]), cond, v => { cond = v; validate(); });
+    const depthSeg = seg('data depth', [[32, '32'], [64, '64']], depth, v => { depth = v; range.max = String(depth - 1); if (pos > depth - 1) pos = depth - 1; range.value = String(pos); posOut.textContent = pos; });
+    const range = h('input', { type: 'range', min: '0', max: String(depth - 1), value: String(pos), 'aria-label': 'trigger position' });
+    const posOut = h('b', null, String(pos));
+    range.addEventListener('input', () => { pos = +range.value; posOut.textContent = pos; });
+    const runB = btn('Run trigger', () => run(false), 'pri');
+    const immB = btn('Run trigger immediate', () => run(true));
+    const stopB = btn('Stop', stop);
+    stopB.disabled = true;
+    const status = h('div', { class: 'status', 'aria-live': 'polite' });
+    const STS = ['Idle', 'Pre-Trigger', 'Waiting for Trigger', 'Post-Trigger', 'Full'];
+    const stEls = STS.map(t => h('span', null, t));
+    add(status, stEls);
+    const wave = h('div', { class: 'figwrap' });
+    const tip = h('div', { class: 'wtip' });
+    wave.append(tip);
+    const msg = h('div', { class: 'msg' }, 'Set up the trigger, then press Run trigger.');
+    const kvs = h('div', { class: 'kvs' });
+
+    put(host,
+        h('div', { class: 'row' }, presetSeg),
+        h('div', { class: 'tblwrap', style: 'margin-bottom:0' }, table),
+        h('div', { class: 'row' }, condSeg, depthSeg,
+            h('label', { class: 'sl', style: 'display:flex;align-items:center;gap:.5rem;font-size:.86rem;color:var(--text-dim);min-width:220px;flex:1' },
+                h('span', { class: 'seg-l' }, 'trigger position'), range, posOut)),
+        h('div', { class: 'row' }, runB, immB, stopB),
+        status, wave, h('p', { class: 'swipe' }, '← swipe the waveform sideways →'), msg, kvs);
+
+    function setStatus(i) { stEls.forEach((e, k) => { e.className = k === i ? 'on' : (k < i ? 'seen' : ''); }); }
+    setStatus(0);
+
+    function applyPreset(k) {
+        const pr = PRESETS[k];
+        for (const [id, r] of Object.entries(rows)) {
+            const v = pr.rows[id];
+            r.on.checked = !!v;
+            r.op.value = v ? v[0] : '==';
+            r.val.value = v ? v[1] : (r.p.radix === 'H' ? 'XXXXXXXX' : 'X'.repeat(r.p.w));
+        }
+        cond = pr.cond; condSeg.pick(cond);
+        validate();
+    }
+    function validate(keepMsg) {
+        let ok = true, any = false;
+        for (const r of Object.values(rows)) {
+            r.tr.classList.toggle('off', !r.on.checked);
+            r.cmp = null;
+            r.val.classList.remove('bad'); r.val.title = '';
+            if (!r.on.checked) continue;
+            any = true;
+            const c = parseCmp(r.p, r.op.value, r.val.value);
+            if (c.err) { ok = false; r.val.classList.add('bad'); r.val.title = c.err; }
+            else r.cmp = c.f;
+        }
+        runB.disabled = busy || !ok || !any;
+        immB.disabled = busy;
+        if (!busy && !keepMsg) {
+            if (!any) msg.textContent = 'No comparator takes part. Tick at least one, or use Run trigger immediate.';
+            else if (!ok) msg.textContent = 'A value does not parse: ' + Object.values(rows).filter(r => r.val.classList.contains('bad')).map(r => r.p.name + ' (' + r.val.title + ')').join(', ') + '.';
+            else msg.textContent = 'Ready. Press Run trigger.';
+            msg.className = !any || !ok ? 'msg bad' : 'msg';
+        }
+        return ok && any;
+    }
+    function condition(cur, prev) {
+        const res = [];
+        for (const r of Object.values(rows)) if (r.on.checked && r.cmp) res.push(r.cmp(r.p.get(cur), r.p.get(prev)));
+        const all = res.every(Boolean), some = res.some(Boolean);
+        return { AND: all, OR: some, NAND: !all, NOR: !some }[cond];
+    }
+
+    /* capture: returns the window and what happened */
+    function capture(immediate) {
+        // time passes between two runs: the design keeps counting
+        advance(core, Math.floor(Math.random() * 200000), { rst: 0, en: 1, thr: THR });
+        const snap = () => ({ st: core.st, cnt: core.cnt, h: core.h });
+        let prev = snap();
+        const tick = () => { const n = step(core, 1, THR); Object.assign(core, n); const c = snap(); const p = prev; prev = c; return [c, p]; };
+        const ring = [];
+        let ignored = -1;
+        for (let i = 0; i < pos; i++) {                    // Pre-Trigger
+            const [c, p] = tick();
+            ring.push(c);
+            if (!immediate && ignored < 0 && condition(c, p)) ignored = i;
+        }
+        let waited = 0, trig = null;
+        const MAX = 1 << 21;
+        while (waited < MAX) {                              // Waiting for Trigger
+            const [c, p] = tick();
+            waited++;
+            if (immediate || condition(c, p)) { trig = c; break; }
+            ring.push(c);
+            if (ring.length > pos) ring.shift();
+        }
+        if (!trig) return { waited, found: false };
+        const win = ring.slice(-pos).concat([trig]);
+        while (win.length < depth) win.push(tick()[0]);   // Post-Trigger
+        return { waited, found: true, win, ignored };
+    }
+
+    function run(immediate) {
+        if (!immediate && !validate()) return;
+        stop(true);
+        busy = true; runB.disabled = immB.disabled = true; stopB.disabled = false;
+        const res = capture(immediate);
+        msg.className = 'msg'; msg.textContent = 'Armed.';
+        put(kvs);
+        const steps = [];
+        if (pos > 0) steps.push(() => { setStatus(1); msg.textContent = `Pre-Trigger: filling the ${pos} sample${pos === 1 ? '' : 's'} that go before the trigger.`; });
+        steps.push(() => { setStatus(2); msg.textContent = immediate ? 'Run Trigger Immediate: the next sample is the trigger.' : 'Waiting for Trigger: the comparators check every sample.'; });
+        if (!res.found) {
+            steps.push(() => {
+                msg.className = 'msg bad';
+                msg.textContent = `No trigger in ${fmt(res.waited)} clocks (${(res.waited / 1e5).toFixed(1)} ms of this design). A real ILA would keep waiting; press Stop, or change the condition.`;
+            });
+        } else {
+            if (pos < depth - 1) steps.push(() => { setStatus(3); msg.textContent = `Triggered. Post-Trigger: ${depth - pos - 1} more samples.`; });
+            steps.push(() => { setStatus(4); finish(res, immediate); });
+        }
+        let i = 0;
+        const go = () => { steps[i++](); if (i < steps.length) timer = setTimeout(go, REDUCED ? 0 : 420); else if (res.found) { busy = false; stopB.disabled = true; validate(true); } };
+        go();
+    }
+    function stop(silent) {
+        if (timer) clearTimeout(timer);
+        timer = null;
+        const was = busy;
+        busy = false; stopB.disabled = true;
+        validate(true);
+        if (was && silent !== true) { setStatus(0); msg.className = 'msg'; msg.textContent = 'Stopped. The core is idle again.'; }
+    }
+    function finish(res, immediate) {
+        drawWave(res.win);
+        const tWait = res.waited;
+        let t = immediate
+            ? `Captured at once: ${pos} samples before the trigger, ${depth - pos - 1} after.`
+            : `Trigger after ${fmt(tWait)} clock${tWait === 1 ? '' : 's'} of waiting (${(tWait / 100).toFixed(2)} µs at 100 MHz). The window holds ${pos} samples before it and ${depth - pos - 1} after.`;
+        if (res.ignored >= 0) t += ` The condition was already true during Pre-Trigger, at sample ${res.ignored}; the core ignored it, because it was still filling the samples before the trigger.`;
+        msg.className = 'msg ok';
+        msg.textContent = t;
+        const tr = res.win[pos];
+        put(kvs, kv('count_s at T', '0x' + hex(tr.cnt, 8), 'acc'), kv('state_s at T', ST[tr.st]), kv('waited', fmt(tWait) + ' clocks'), kv('window', depth + ' samples'));
+    }
+
+    /* the waveform window */
+    function drawWave(win) {
+        const N = win.length, X0 = 132, W = 900, X1 = W - 14, sw = (X1 - X0) / N;
+        const g = svg(W, 214, 'Captured waveform with the trigger marker');
+        const rowsY = [['count_s[31:0]', 62], ['state_s[1:0]', 104], ['hit_s', 146], ['rst_v', 184]];
+        R(g, 0, 0, W, 214, 'wv-bg', 8);
+        const every = N > 32 ? 8 : 4;
+        for (let k = 0; k <= N; k += every) {
+            T(g, X0 + k * sw, 26, String(k), 'wv-ax', 'middle');
+            P(g, `M${X0 + k * sw} 34V200`, 'wv-grid');
+        }
+        for (const [n, y] of rowsY) T(g, X0 - 10, y + 4, n, 'wv-name', 'end');
+        const busRow = (vals, y, lab, cls) => {
+            let a = 0;
+            for (let k = 1; k <= N; k++) {
+                if (k < N && vals[k] === vals[a]) continue;
+                const xa = X0 + a * sw, xb = X0 + k * sw, sl = Math.min(3, (xb - xa) / 3);
+                P(g, `M${xa} ${y}L${xa + sl} ${y - 10}H${xb - sl}L${xb} ${y}L${xb - sl} ${y + 10}H${xa + sl}Z`, cls);
+                const L = lab(vals[a], xb - xa);
+                if (L) T(g, (xa + xb) / 2, y + 3.5, L[0], L[1], 'middle');
+                a = k;
+            }
+        };
+        busRow(win.map(x => x.cnt), 62, (v, wpx) => wpx >= 78 ? ['0x' + hex(v, 8), 'wv-t'] : wpx >= 20 ? [hex(v & 0xFFF, 3), 'wv-t wv-sm'] : null, 'wv-bus');
+        busRow(win.map(x => x.st), 104, (v, wpx) => wpx >= 34 ? [ST[v], 'wv-t'] : null, 'wv-bus st');
+        const bitRow = (vals, y) => {
+            let d = `M${X0} ${vals[0] ? y - 10 : y + 10}`, cur = vals[0];
+            for (let k = 1; k < N; k++) if (vals[k] !== cur) { d += `H${X0 + k * sw}V${vals[k] ? y - 10 : y + 10}`; cur = vals[k]; }
+            P(g, d + `H${X1}`, 'wv-bit');
+        };
+        bitRow(win.map(x => x.h), 146);
+        bitRow(win.map(() => 0), 184);
+        const tx = X0 + pos * sw;
+        P(g, `M${tx} 34V204`, 'wv-trig');
+        T(g, tx + 4, 44, 'T', 'wv-trigt');
+        const cur = P(g, 'M0 0', 'wv-cur');
+        cur.style.display = 'none';
+        const hit = R(g, X0, 30, X1 - X0, 176, 'bar-hit', 0);
+        hit.setAttribute('tabindex', '0');
+        hit.setAttribute('aria-label', 'waveform: use the arrow keys to move the cursor');
+        let at = pos;
+        const show = k => {
+            at = Math.max(0, Math.min(N - 1, k));
+            const x = X0 + (at + 0.5) * sw;
+            cur.setAttribute('d', `M${x} 34V204`); cur.style.display = '';
+            const smp = win[at];
+            put(tip, h('b', null, `sample ${at} · T${at - pos >= 0 ? '+' : ''}${at - pos}`),
+                h('div', null, h('span', null, 'count_s'), h('span', null, '0x' + hex(smp.cnt, 8))),
+                h('div', null, h('span', null, 'state_s'), h('span', null, CODE[smp.st].toString(2).padStart(2, '0') + ' ' + ST[smp.st])),
+                h('div', null, h('span', null, 'hit_s'), h('span', null, String(smp.h))),
+                h('div', null, h('span', null, 'rst_v'), h('span', null, '0')));
+            const box = g.getBoundingClientRect(), scale = box.width / W;
+            const px = x * scale;
+            tip.style.display = 'block';
+            const left = Math.min(px + 12, box.width - tip.offsetWidth - 4);
+            tip.style.left = Math.max(4, left) + 'px';
+            tip.style.top = (34 * scale) + 'px';
+        };
+        const hide = () => { cur.style.display = 'none'; tip.style.display = 'none'; };
+        hit.addEventListener('pointermove', e => { const r = g.getBoundingClientRect(); show(Math.floor(((e.clientX - r.left) / r.width * W - X0) / sw)); });
+        hit.addEventListener('pointerleave', hide);
+        hit.addEventListener('focus', () => show(at));
+        hit.addEventListener('blur', hide);
+        hit.addEventListener('keydown', e => {
+            if (e.key === 'ArrowRight') { e.preventDefault(); show(at + 1); }
+            if (e.key === 'ArrowLeft') { e.preventDefault(); show(at - 1); }
+        });
+        wave.querySelectorAll('svg').forEach(x => x.remove());
+        g.style.minWidth = '720px';
+        wave.insertBefore(g, tip);
+    }
+
+    applyPreset('hit');
+    drawWave(capture(true).win);
+    setStatus(0);
+    msg.className = 'msg';
+    msg.textContent = 'This first window is a Run Trigger Immediate capture. Set up the trigger, then press Run trigger.';
+})();
+
+/* ======================================================================
+   05 The VIO model: a dashboard on the same counter at 100 MHz
+   Inputs are read once per refresh; outputs are written at once, like the
+   dashboard does. Reset outputs puts the core back to its initial values
+   and leaves the dashboard out of sync, as UG908 describes.
+   ====================================================================== */
+(function vioModel() {
+    const host = $('viom');
+    if (!host) return;
+    const INIT = { rst: 1, en: 0, thr: 0x00FF };
+    const CLK_PER_MS = 100000;                     // 100 MHz
+    const core = newCore();
+    const hw = { ...INIT };                        // what the core drives
+    const ui = { ...INIT };                        // what the dashboard shows
+    let outOfSync = false, refresh = 500, persist = 8, timer = null, last = performance.now();
+    let reads = 0, act = [{ r: 0, f: 0 }, { r: 0, f: 0 }], hist = [], acc = [{ r: 0, f: 0 }, { r: 0, f: 0 }];
+    let between = { cyc: 0, cnt: 0, hold: 0 }, accCyc = 0, lastRead = { st: 0, cnt: 0 }, prevCnt = 0, prevHits = 0;
+
+    const onTrans = (a, b) => {
+        for (let bit = 0; bit < 2; bit++) {
+            const x = (CODE[a] >> bit) & 1, y = (CODE[b] >> bit) & 1;
+            if (!x && y) act[bit].r = 1;
+            if (x && !y) act[bit].f = 1;
+        }
+    };
+    function run(now) {
+        let ms = Math.min(now - last, 3600e3);
+        last = now;
+        const cyc = Math.round(ms * CLK_PER_MS);
+        advance(core, cyc, hw, onTrans);
+        accCyc += cyc;
+    }
+    function read() {
+        run(performance.now());
+        reads++;
+        hist.push(act.map(a => ({ ...a })));
+        if (hist.length > 80) hist.shift();
+        if (persist === Infinity) { acc.forEach((a, i) => { a.r |= act[i].r; a.f |= act[i].f; }); }
+        act = [{ r: 0, f: 0 }, { r: 0, f: 0 }];
+        between = { cyc: accCyc, cnt: (core.cnt - prevCnt + 4294967296) % 4294967296, hold: core.hits - prevHits };
+        accCyc = 0; prevCnt = core.cnt; prevHits = core.hits;
+        lastRead = { st: core.st, cnt: core.cnt };
+        draw();
+    }
+    function shown(bit) {
+        if (persist === Infinity) return acc[bit];
+        const o = { r: 0, f: 0 };
+        for (const a of hist.slice(-persist)) { o.r |= a[bit].r; o.f |= a[bit].f; }
+        return o;
+    }
+    const arrow = a => a.r && a.f ? '↕' : a.r ? '↑' : a.f ? '↓' : '–';
+    function restart() { if (timer) clearInterval(timer); timer = setInterval(read, refresh); }
+    function write(k, v) {
+        run(performance.now());
+        ui[k] = v; hw[k] = v;
+        draw();
+    }
+
+    // controls
+    const status = h('span', { class: 'vstat' }, h('i'), h('span'));
+    const refSeg = seg('CORE_REFRESH_RATE_MS', [[250, '250'], [500, '500'], [1000, '1000']], refresh, v => { refresh = v; restart(); });
+    const perSeg = seg('activity persistence', [[8, 'Short (8)'], [80, 'Long (80)'], [Infinity, 'Infinite']], persist, v => {
+        persist = v;
+        if (v === Infinity) acc = [{ r: 0, f: 0 }, { r: 0, f: 0 }];
+        draw();
+    });
+    const resetAct = btn('Reset activity', () => { hist = []; acc = [{ r: 0, f: 0 }, { r: 0, f: 0 }]; act = [{ r: 0, f: 0 }, { r: 0, f: 0 }]; draw(); }, 'sm');
+    const resetOut = btn('Reset outputs', () => { run(performance.now()); Object.assign(hw, INIT); outOfSync = true; draw(); }, 'sm');
+    const commit = btn('Commit outputs', () => { run(performance.now()); Object.assign(hw, ui); outOfSync = false; draw(); }, 'sm pri');
+    const pull = btn('Refresh outputs from core', () => { Object.assign(ui, hw); outOfSync = false; draw(); }, 'sm');
+    const sync = h('div', { class: 'row', style: 'margin:0.2rem 0 0' }, commit, pull);
+
+    // tables
+    const vState = h('td', { class: 'val' }), vCount = h('td', { class: 'val' });
+    const aState = h('td'), aCount = h('td', { class: 'tick' }, 'one per bit; not modelled');
+    const inTbl = h('table', { class: 'dash' },
+        h('thead', null, h('tr', null, h('th', null, 'input probe'), h('th', null, 'value'), h('th', null, 'activity'))),
+        h('tbody', null,
+            h('tr', null, h('td', { class: 'pn' }, 'state_s[1:0]'), vState, aState),
+            h('tr', null, h('td', { class: 'pn' }, 'count_s[31:0]'), vCount, aCount)));
+    const sw = (k, label) => {
+        const b = h('button', { type: 'button', class: 'sw', role: 'switch', 'aria-checked': 'false', 'aria-label': label }, h('i'), h('span'));
+        b.addEventListener('click', () => { if (!outOfSync) write(k, ui[k] ? 0 : 1); });
+        return b;
+    };
+    const swRst = sw('rst', 'rst_v'), swEn = sw('en', 'en_v');
+    const thrIn = h('input', { class: 'inp', type: 'text', value: '00FF', spellcheck: 'false', 'aria-label': 'thr value in hex', style: 'width:7ch' });
+    const thrSet = btn('Write', () => setThr(), 'sm');
+    function setThr() {
+        if (outOfSync) return;
+        const t = thrIn.value.trim().replace(/^0x/i, '');
+        if (!/^[0-9a-fA-F]{1,4}$/.test(t)) { thrIn.classList.add('bad'); return; }
+        thrIn.classList.remove('bad');
+        write('thr', parseInt(t, 16));
+    }
+    thrIn.addEventListener('keydown', e => { if (e.key === 'Enter') setThr(); });
+    const outTbl = h('table', { class: 'dash' },
+        h('thead', null, h('tr', null, h('th', null, 'output probe'), h('th', null, 'value'), h('th', null, 'initial'))),
+        h('tbody', null,
+            h('tr', null, h('td', { class: 'pn' }, 'rst_v'), h('td', null, swRst), h('td', { class: 'tick' }, '0x1')),
+            h('tr', null, h('td', { class: 'pn' }, 'en_v'), h('td', null, swEn), h('td', { class: 'tick' }, '0x0')),
+            h('tr', null, h('td', { class: 'pn' }, 'thr[15:0]'), h('td', null, h('span', { style: 'display:inline-flex;gap:.4rem;align-items:center' }, h('span', { class: 'tick' }, '0x'), thrIn, thrSet)), h('td', { class: 'tick' }, '0x00FF'))));
+    const truth = h('div', { class: 'kvs' });
+    const note = h('div', { class: 'msg' });
+    const readNo = h('span', { class: 'tick' });
+
+    put(host,
+        h('div', { class: 'row' }, status, readNo),
+        h('div', { class: 'row' }, refSeg, perSeg),
+        h('div', { class: 'vio' },
+            h('div', null, h('p', { class: 'h4' }, 'Inputs · read every refresh'), h('div', { class: 'tblwrap', style: 'margin-bottom:.5rem' }, inTbl),
+                h('div', { class: 'row' }, resetAct)),
+            h('div', null, h('p', { class: 'h4' }, 'Outputs · written at once'), h('div', { class: 'tblwrap', style: 'margin-bottom:.5rem' }, outTbl),
+                h('div', { class: 'row' }, resetOut), sync)),
+        h('p', { class: 'h4' }, 'Between the last two readings · what the VIO cannot show'),
+        truth, note);
+
+    function draw() {
+        const cur = outOfSync ? ['vstat warn', 'Outputs out-of-sync'] :
+            (hw.rst === INIT.rst && hw.en === INIT.en && hw.thr === INIT.thr ? ['vstat', 'OK – Outputs Reset'] : ['vstat', 'OK']);
+        status.className = cur[0]; status.lastChild.textContent = cur[1];
+        readNo.textContent = `reading ${fmt(reads)} · every ${refresh} ms`;
+        const st = lastRead.st;
+        vState.textContent = CODE[st].toString(2).padStart(2, '0') + ' ' + ST[st].toLowerCase();
+        vCount.textContent = '0x' + hex(lastRead.cnt, 8);
+        const a1 = shown(1), a0 = shown(0);
+        put(aState, h('span', { class: 'tick' }, '[1] '), h('span', { class: 'act' + (a1.r || a1.f ? '' : ' none') }, arrow(a1)),
+            h('span', { class: 'tick' }, '  [0] '), h('span', { class: 'act' + (a0.r || a0.f ? '' : ' none') }, arrow(a0)));
+        for (const [b, k] of [[swRst, 'rst'], [swEn, 'en']]) {
+            b.setAttribute('aria-checked', String(!!ui[k]));
+            b.lastChild.textContent = ui[k] ? '1' : '0';
+            b.disabled = outOfSync;
+        }
+        if (document.activeElement !== thrIn) thrIn.value = hex(ui.thr, 4);
+        thrIn.disabled = thrSet.disabled = outOfSync;
+        sync.style.display = outOfSync ? '' : 'none';
+        resetOut.disabled = outOfSync;
+        const ms = between.cyc / CLK_PER_MS;
+        put(truth,
+            kv('clock cycles', fmt(between.cyc)),
+            kv('counts added', fmt(between.cnt)),
+            kv('visits to HOLD', fmt(between.hold), 'acc'),
+            kv('time in HOLD', between.cyc ? (100 * between.hold * 16 / between.cyc).toFixed(3) + ' %' : '0 %'));
+        let t;
+        if (outOfSync) t = 'The core went back to its initial values (rst_v = 1, en_v = 0, thr = 0x00FF), but the dashboard still shows the old ones. Commit them to the core, or take the core’s values into the dashboard.';
+        else if (hw.rst) t = 'rst_v is 1, its initial value: the counter is held in reset. Switch rst_v to 0, then en_v to 1.';
+        else if (!hw.en && core.st === 0) t = 'Out of reset but not enabled: the counter waits in IDLE. Switch en_v to 1.';
+        else if (between.hold > 0) t = `In ${ms.toFixed(0)} ms the counter went through HOLD ${fmt(between.hold)} times, yet almost every reading says run: HOLD lasts 16 cycles out of every ${fmt(PERIOD)}. Only the activity arrows give it away.`;
+        else t = 'Running. The first HOLD comes when count[15:0] reaches the threshold.';
+        note.textContent = t;
+    }
+    draw();
+    restart();
+    document.addEventListener('visibilitychange', () => { if (document.hidden) { clearInterval(timer); timer = null; } else { last = performance.now(); restart(); } });
+})();
+
+/* ======================================================================
+   08 The cost chart: block RAM against depth (one series, no legend)
+   ====================================================================== */
+(function costChart() {
+    const host = $('bram-chart');
+    if (!host || typeof SWEEP === 'undefined') return;
+    let lastW = 0;
+    /* drawn at the width of its box, so marks and text keep their size */
+    function draw() {
+    const W = Math.round(Math.max(560, Math.min(1100, host.clientWidth || 760)));
+    if (W === lastW) return;
+    lastW = W;
+    host.replaceChildren();
+    const H = 270, L = 64, Rr = 16, Tt = 22, B = 44;
+    const pw = W - L - Rr, ph = H - Tt - B;
+    const tiles = d => d.b36 + d.b18 / 2;
+    const max = Math.max(...SWEEP.map(tiles));
+    const step = [10, 20, 25, 50, 100].find(st => Math.ceil(max / st) <= 7) || 100;
+    const top = Math.ceil(max / step) * step;
+    const y = v => Tt + ph - v / top * ph;
+    const g = svg(W, H, `Bar chart: block RAM tiles of the ILA for each depth, from ${fmt(SWEEP[0].depth)} to ${fmt(SWEEP[SWEEP.length - 1].depth)} samples`);
+    const tip = h('div', { class: 'wtip' });
+    for (let v = 0; v <= top; v += step) {
+        P(g, `M${L} ${y(v)}H${W - Rr}`, v === 0 ? 'ch-base' : 'ch-grid');
+        T(g, L - 8, y(v) + 3.5, String(v), 'ch-ax', 'end');
+    }
+    T(g, L - 8, 12, 'RAMB36 tiles', 'ch-ax', 'start');
+    const band = pw / SWEEP.length, bw = 24, bars = [];
+    SWEEP.forEach((d, i) => {
+        const cx = L + band * (i + 0.5), v = tiles(d), yt = y(v), yb = y(0);
+        const r = Math.min(4, yb - yt);
+        const bar = P(g, `M${cx - bw / 2} ${yb}V${yt + r}Q${cx - bw / 2} ${yt} ${cx - bw / 2 + r} ${yt}H${cx + bw / 2 - r}Q${cx + bw / 2} ${yt} ${cx + bw / 2} ${yt + r}V${yb}Z`, 'bar');
+        bars.push(bar);
+        T(g, cx, H - B + 18, (d.depth / 1024) + 'K', 'ch-ax', 'middle');
+        if (d.depth === 4096 || i === SWEEP.length - 1 || i === 0) T(g, cx, yt - 6, fmt(v), 'ch-lab', 'middle');
+        const hit = R(g, cx - band / 2, Tt, band, ph + 26, 'bar-hit', 0);
+        hit.setAttribute('tabindex', '0');
+        hit.setAttribute('aria-label', `${fmt(d.depth)} samples: ${fmt(v)} RAMB36 tiles, ILA ${fmt(d.lut)} LUTs, ${fmt(d.ff)} flip-flops`);
+        const show = () => {
+            bars.forEach((b, k) => b.classList.toggle('dim', k !== i));
+            put(tip, h('b', null, `${fmt(d.depth)} samples`),
+                h('div', null, h('span', null, 'tiles'), h('span', null, fmt(v))),
+                h('div', null, h('span', null, 'RAMB36 / RAMB18'), h('span', null, `${d.b36} / ${d.b18}`)),
+                h('div', null, h('span', null, 'ILA LUTs'), h('span', null, fmt(d.lut))),
+                h('div', null, h('span', null, 'ILA FFs'), h('span', null, fmt(d.ff))));
+            const box = g.getBoundingClientRect(), sc = box.width / W;
+            tip.style.display = 'block';
+            const left = Math.min(cx * sc + 14, box.width - tip.offsetWidth - 4);
+            tip.style.left = Math.max(4, left) + 'px';
+            tip.style.top = Math.max(0, (yt - 40) * sc) + 'px';
+        };
+        const hide = () => { bars.forEach(b => b.classList.remove('dim')); tip.style.display = 'none'; };
+        hit.addEventListener('pointerenter', show);
+        hit.addEventListener('pointerleave', hide);
+        hit.addEventListener('focus', show);
+        hit.addEventListener('blur', hide);
+    });
+    T(g, L + pw / 2, H - 6, 'samples (C_DATA_DEPTH)', 'ch-ax', 'middle');
+    host.append(g, tip);
+    }
+    draw();
+    let rt = null;
+    addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(draw, 150); });
+})();
+
+})();
+</script>
+</body>
+</html>

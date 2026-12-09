@@ -128,10 +128,17 @@
             return "<li>" + esc(tag) + "</li>";
         }).join("");
 
+        /* Links to other sites open in a new tab; a page of this site opens
+           in the same one. */
         var links = (entry.links || []).map(function (link) {
-            return '<a href="' + esc(link.url) + '" target="_blank" rel="noopener">' +
+            var external = /^https?:\/\//i.test(link.url);
+            return '<a href="' + esc(link.url) + '"' +
+                   (external ? ' target="_blank" rel="noopener"' : "") + ">" +
                    esc(link.label) + " &rarr;</a>";
         }).join("");
+
+        /* An entry with its own page ("url") links its title there. */
+        var href = entry.url ? esc(entry.url) : "log.html#" + esc(entry.id);
 
         var head =
             '<div class="log-meta">' +
@@ -143,7 +150,7 @@
                       '<ul class="tags">' + tags + "</ul>"
                     : "") +
             "</div>" +
-            '<h3><a href="log.html#' + esc(entry.id) + '">' +
+            '<h3><a href="' + href + '">' +
                 esc(entry.title) + "</a></h3>";
 
         if (!full) {
