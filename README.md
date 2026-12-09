@@ -72,9 +72,6 @@ başına yeni bir blok eklemek. HTML'e dokunmuyorsun, sayfa kendi kendine
 
 Commit'leyip push'ladığında yayında. Başka adım yok.
 
-**Dikkat:** şu an dosyada 3 tane örnek kayıt var (FSM encoding, clock enable,
-UART). Bunlar başlangıç içeriği — kendi yazdıklarınla değiştir ya da sil.
-
 ---
 
 ## Görseller
